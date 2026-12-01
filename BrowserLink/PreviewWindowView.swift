@@ -19,7 +19,7 @@ struct PreviewWindowView: View {
     
     /// True only when the page being shown is loaded over https.
     private var isSecureConnection: Bool {
-        (viewModel.currentURL ?? url).scheme?.lowercased() == "https"
+        (viewModel.currentURL ?? LinkSupport.httpsUpgrade(of: url) ?? url).scheme?.lowercased() == "https"
     }
 
     private var downloadErrorBinding: Binding<Bool> {
@@ -475,7 +475,61 @@ final class PreviewViewModel: ObservableObject {
     /// DNS failure) can sometimes no-op rather than actually retry.
     func retryOriginalLoad(_ url: URL) {
         loadError = nil
-        webView?.load(URLRequest(url: url))
+        load(original: url)
+    }
+
+    /// How long the https version of an http link gets to start loading. Sites
+    /// with no https often leave the connection hanging rather than refusing
+    /// it, which would otherwise take a minute or more to time out.
+    private static let upgradeTimeout: TimeInterval = 8
+    private var upgradeWatchdog: DispatchWorkItem?
+
+    /// Loads a link. http links are upgraded to https (see LinkSupport); there
+    /// is no fallback to http, so if the https version doesn't start loading in
+    /// time, the "No Secure Version Found" screen is shown.
+    func load(original url: URL) {
+        upgradeWatchdog?.cancel()
+        let target = LinkSupport.httpsUpgrade(of: url) ?? url
+        upgradedFrom = target == url ? nil : url
+
+        var request = URLRequest(url: target)
+        guard upgradedFrom != nil else {
+            webView?.load(request)
+            return
+        }
+
+        request.timeoutInterval = Self.upgradeTimeout
+        webView?.load(request)
+
+        let watchdog = DispatchWorkItem { [weak self] in
+            guard let self, let original = self.upgradedFrom else { return }
+            self.webView?.stopLoading()   // reports "cancelled", which is ignored
+            self.isLoading = false
+            self.loadError = .upgradeFailed(original: original)
+        }
+        upgradeWatchdog = watchdog
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.upgradeTimeout, execute: watchdog)
+    }
+
+    /// The page started arriving (or failed on its own), so stop waiting.
+    func stopUpgradeWatchdog() {
+        upgradeWatchdog?.cancel()
+        upgradeWatchdog = nil
+    }
+
+    /// Set when the link arrived as http and Quick Preview tried https instead.
+    var upgradedFrom: URL?
+
+    /// The error to show for a failed load. If it was the https upgrade of the
+    /// original address that failed, say so, instead of a generic network error.
+    func error(for error: Error) -> PreviewLoadError {
+        if let original = upgradedFrom,
+           let failing = (error as NSError).userInfo[NSURLErrorFailingURLErrorKey] as? URL,
+           failing.scheme?.lowercased() == "https",
+           failing.host?.lowercased() == original.host?.lowercased() {
+            return .upgradeFailed(original: original)
+        }
+        return .transport(error)
     }
 }
 
@@ -488,6 +542,15 @@ struct PreviewLoadError: Identifiable {
     let systemImage: String
     /// False when retrying can't possibly help (e.g. a blocked insecure site).
     var canRetry = true
+
+    /// The link was http, and its https version couldn't be loaded.
+    static func upgradeFailed(original: URL) -> PreviewLoadError {
+        PreviewLoadError(
+            title: "No Secure Version Found",
+            message: "This link uses http, which isn't encrypted. BrowserLink tried the secure (https) version of \(original.host ?? "the site"), but it couldn't be loaded. Quick Preview never uses unencrypted connections, so you can open it in a browser instead.",
+            systemImage: "lock.slash.fill"
+        )
+    }
 
     static func transport(_ error: Error) -> PreviewLoadError {
         let nsError = error as NSError
@@ -608,7 +671,7 @@ struct WebView: NSViewRepresentable {
         webView.allowsBackForwardNavigationGestures = true
         viewModel.attach(webView)
 
-        webView.load(URLRequest(url: url))
+        viewModel.load(original: url)
         return webView
     }
 
@@ -829,6 +892,10 @@ struct WebView: NSViewRepresentable {
             dialogsSuppressed = false   // a new page gets a fresh start
         }
 
+        func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+            viewModel.stopUpgradeWatchdog()
+        }
+
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
             viewModel.isLoading = false
         }
@@ -836,7 +903,8 @@ struct WebView: NSViewRepresentable {
         func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
             viewModel.isLoading = false
             if !isIgnorableError(error) {
-                viewModel.loadError = .transport(error)
+                viewModel.stopUpgradeWatchdog()
+                viewModel.loadError = viewModel.error(for: error)
             }
         }
 
@@ -855,7 +923,8 @@ struct WebView: NSViewRepresentable {
             // behavior, not a real failure, and shouldn't show an error screen.
             viewModel.isLoading = false
             if !isIgnorableError(error) {
-                viewModel.loadError = .transport(error)
+                viewModel.stopUpgradeWatchdog()
+                viewModel.loadError = viewModel.error(for: error)
             }
         }
 

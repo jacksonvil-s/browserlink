@@ -12,8 +12,57 @@ enum LinkSupport {
         url.isFileURL && htmlExtensions.contains(url.pathExtension.lowercased())
     }
 
+    /// True for addresses that only exist on this Mac or your own network:
+    /// localhost, loopback and private IP addresses, ".local" names and
+    /// single-word hosts like "nas". These can't have a public https version,
+    /// so Quick Preview loads them as http (App Transport Security allows this
+    /// through NSAllowsLocalNetworking).
+    static func isLocalNetworkHost(_ url: URL) -> Bool {
+        guard let host = url.host?.lowercased(), !host.isEmpty else { return false }
+
+        if host == "localhost" || host.hasSuffix(".localhost") || host.hasSuffix(".local") { return true }
+
+        // IPv6: loopback, unique-local (fc00::/7) and link-local (fe80::/10).
+        if host.contains(":") {
+            return host == "::1" || host.hasPrefix("fc") || host.hasPrefix("fd")
+                || ["fe8", "fe9", "fea", "feb"].contains { host.hasPrefix($0) }
+        }
+
+        // IPv4: 127/8, 10/8, 172.16/12, 192.168/16, 169.254/16.
+        let parts = host.split(separator: ".", omittingEmptySubsequences: false).compactMap { Int($0) }
+        if parts.count == 4, parts.count == host.split(separator: ".", omittingEmptySubsequences: false).count,
+           parts.allSatisfy({ (0...255).contains($0) }) {
+            switch parts[0] {
+            case 127, 10: return true
+            case 172: return (16...31).contains(parts[1])
+            case 192: return parts[1] == 168
+            case 169: return parts[1] == 254
+            default: return false
+            }
+        }
+
+        // A single word with no dots ("nas", "printer") is a local name.
+        return !host.contains(".")
+    }
+
+    /// The https version of an http link, or nil if there is nothing to upgrade
+    /// (not http, or a local-network address).
+    /// Quick Preview tries this instead of the http address. A port of 80 is
+    /// dropped (it means "default http"); any other port is left to
+    /// `previewUnavailableReason`, since https on a custom port is a guess.
+    static func httpsUpgrade(of url: URL) -> URL? {
+        guard url.scheme?.lowercased() == "http",
+              !isLocalNetworkHost(url),
+              var components = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return nil }
+        if let port = components.port, port != 80 { return nil }
+        components.scheme = "https"
+        components.port = nil
+        return components.url
+    }
+
     /// Why Quick Preview can't open this link, or nil if it can.
-    ///   - http:  Quick Preview refuses unencrypted pages (App Transport Security).
+    ///   - http:  upgraded to https, or loaded as-is for local-network
+    ///            addresses; refused only on a custom port of a public site.
     ///   - file:  the sandbox can't read files outside the app.
     ///   - other: Quick Preview only shows web pages.
     static func previewUnavailableReason(for url: URL) -> String? {
@@ -21,7 +70,10 @@ enum LinkSupport {
         case "https":
             return nil
         case "http":
-            return "Quick Preview needs a secure (https) link."
+            if isLocalNetworkHost(url) { return nil }
+            return httpsUpgrade(of: url) == nil
+                ? "Quick Preview can't open unencrypted links on a custom port."
+                : nil
         case "file":
             return "Quick Preview can't open files on your Mac."
         default:

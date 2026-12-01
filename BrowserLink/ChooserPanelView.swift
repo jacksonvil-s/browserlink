@@ -530,7 +530,9 @@ struct ChooserPanelView: View {
                 sectionLabel("Private")
                 ChooserRow(
                     title: "Quick Preview",
-                    subtitle: "Private window · nothing is saved",
+                    subtitle: LinkSupport.httpsUpgrade(of: url) != nil
+                        ? "Tries the secure (https) version · nothing is saved"
+                        : "Private window · nothing is saved",
                     badge: "P",
                     isFocused: isFocused(.preview),
                     tint: settings.tintColor,
