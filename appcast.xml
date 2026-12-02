@@ -8,7 +8,7 @@
             <sparkle:version>19</sparkle:version>
             <sparkle:shortVersionString>1.7.0</sparkle:shortVersionString>
             <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
-            <sparkle:releaseNotesLink>https://raw.githubusercontent.com/jacksonvil-s/browserlink/main/releases/v1.6.2/notes.md</sparkle:releaseNotesLink>
+            <sparkle:releaseNotesLink>https://raw.githubusercontent.com/jacksonvil-s/browserlink/main/releases/v1.7.0/notes.md</sparkle:releaseNotesLink>
             <enclosure url="https://raw.githubusercontent.com/jacksonvil-s/browserlink/main/releases/v1.7.0/BrowserLink-v1.7.0.zip" length="2345341" type="application/octet-stream" sparkle:edSignature="VMMOGDRTZmK1owIYsDuXOGmhEQiUOCYfheSuAiVKncDBrrXi3F+JkBV1rUcfAPfN0k6TjUxihCiaH6L9GWQZDQ=="/>
         </item>
         <item>
