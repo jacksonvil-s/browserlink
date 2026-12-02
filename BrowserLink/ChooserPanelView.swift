@@ -1,6 +1,61 @@
 import SwiftUI
 import AppKit
 
+// MARK: - Liquid Glass
+
+extension View {
+    /// Liquid Glass (macOS 26+) with a faint wash of the interface colour.
+    /// Older systems, and builds from an older Xcode, get the translucent
+    /// material the app used before.
+    @ViewBuilder
+    func liquidGlass(cornerRadius: CGFloat, tint: Color? = nil) -> some View {
+        #if compiler(>=6.2)
+        if #available(macOS 26.0, *) {
+            self.glassEffect(
+                tint.map { Glass.regular.tint($0.opacity(0.10)) } ?? Glass.regular,
+                in: .rect(cornerRadius: cornerRadius)
+            )
+        } else {
+            self.background(Self.materialBackdrop(cornerRadius: cornerRadius, tint: tint))
+        }
+        #else
+        self.background(Self.materialBackdrop(cornerRadius: cornerRadius, tint: tint))
+        #endif
+    }
+
+    private static func materialBackdrop(cornerRadius: CGFloat, tint: Color?) -> some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                .fill(.ultraThinMaterial)
+            if let tint {
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .fill(tint.opacity(0.06))
+            }
+        }
+    }
+}
+
+extension View {
+    /// Liquid Glass button style (macOS 26+); the usual bordered style before that.
+    /// Set on a container, it applies to every button inside that has no style of its own.
+    @ViewBuilder
+    func glassButton(prominent: Bool = false) -> some View {
+        #if compiler(>=6.2)
+        if #available(macOS 26.0, *) {
+            if prominent {
+                self.buttonStyle(.glassProminent)
+            } else {
+                self.buttonStyle(.glass)
+            }
+        } else {
+            if prominent { self.buttonStyle(.borderedProminent) } else { self.buttonStyle(.bordered) }
+        }
+        #else
+        if prominent { self.buttonStyle(.borderedProminent) } else { self.buttonStyle(.bordered) }
+        #endif
+    }
+}
+
 // MARK: - Panel
 
 /// The floating chooser window.
@@ -224,7 +279,7 @@ struct ChooserPanelView: View {
             guard height > 50 else { return }
             DispatchQueue.main.async { onPreferredHeight(height + 2) }
         }
-        .background(glass)
+        .liquidGlass(cornerRadius: Self.cornerRadius, tint: settings.tintColor)
         .overlay(
             RoundedRectangle(cornerRadius: Self.cornerRadius, style: .continuous)
                 .strokeBorder(Color.primary.opacity(0.1), lineWidth: 1)
@@ -254,16 +309,6 @@ struct ChooserPanelView: View {
                 onReturn: activateFocus
             )
         )
-    }
-
-    /// Translucent material with a faint wash of the interface colour.
-    private var glass: some View {
-        ZStack {
-            RoundedRectangle(cornerRadius: Self.cornerRadius, style: .continuous)
-                .fill(.ultraThinMaterial)
-            RoundedRectangle(cornerRadius: Self.cornerRadius, style: .continuous)
-                .fill(settings.tintColor.opacity(0.06))
-        }
     }
 
     // MARK: Address bar

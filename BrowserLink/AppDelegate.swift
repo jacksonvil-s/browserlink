@@ -921,17 +921,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
 
         let window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: windowWidth, height: windowHeight),
-            styleMask: [.titled, .closable, .resizable, .miniaturizable, .fullSizeContentView],
+            styleMask: [.titled, .closable, .resizable, .miniaturizable],
             backing: .buffered,
             defer: false
         )
         window.contentViewController = hosting
         hosting.view.frame = NSRect(x: 0, y: 0, width: windowWidth, height: windowHeight)
         window.setContentSize(NSSize(width: windowWidth, height: windowHeight))
-        window.titleVisibility = .hidden
-        window.titlebarAppearsTransparent = true
-        window.isMovableByWindowBackground = true
+        // A standard window: the title bar shows the page title, and the
+        // controls live in the dock along the bottom of the page.
+        window.titleVisibility = .visible
         window.minSize = NSSize(width: 640, height: 480)
+        // Groundwork for becoming a regular app: preview windows are private,
+        // so they must never be saved and reopened by macOS, and they behave
+        // like normal windows (full screen allowed, one window per page).
+        window.isRestorable = false
+        window.tabbingMode = .disallowed
+        window.collectionBehavior.insert(.fullScreenPrimary)
         // Centre on the screen chosen in "Show chooser on", not always the main one.
         window.setFrameOrigin(NSPoint(
             x: screenFrame.midX - windowWidth / 2,

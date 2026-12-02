@@ -5,6 +5,16 @@ import Combine
 /// The quick-preview window. Uses an ephemeral (non-persistent) WKWebView data store,
 /// meaning cookies/cache/localStorage/history are held only in memory and vanish
 /// completely the moment this window closes — nothing touches disk.
+///
+/// Layout: a plain title bar carrying the page title, the page itself, and a
+/// floating glass "dock" along the bottom with everything you need — back and
+/// forward, an editable address field that doubles as the progress bar,
+/// reload, find, open-elsewhere and a menu. Small chips in the dock show the
+/// private session, JavaScript off and zoom.
+///
+/// Every command (back, reload, find, zoom, edit address…) is defined once in
+/// `PreviewActions`, so the dock, the keyboard shortcuts and — later — a real
+/// menu bar all use the same list. See PreviewCommands.swift.
 struct PreviewWindowView: View {
     let url: URL
     let onOpenInRealBrowser: (InstalledBrowser) -> Void
@@ -16,10 +26,37 @@ struct PreviewWindowView: View {
     @ObservedObject private var settings = AppSettings.shared
     @State private var didCopyAddress = false
     @FocusState private var findFieldFocused: Bool
-    
+
+    // Address editing
+    @State private var isEditingAddress = false
+    @State private var addressDraft = ""
+    @State private var addressProblem: String?
+    @FocusState private var addressFocused: Bool
+
+    // MARK: Derived state
+
+    /// While an error screen is up, the address shows the page that failed, not
+    /// the earlier page the web view is still holding.
+    private var displayedURL: URL {
+        if viewModel.loadError != nil, let failed = viewModel.failedURL { return failed }
+        return viewModel.currentURL ?? url
+    }
+
     /// True only when the page being shown is loaded over https.
     private var isSecureConnection: Bool {
-        (viewModel.currentURL ?? LinkSupport.httpsUpgrade(of: url) ?? url).scheme?.lowercased() == "https"
+        let shown: URL
+        if viewModel.loadError != nil, let failed = viewModel.failedURL {
+            shown = failed
+        } else {
+            shown = viewModel.currentURL ?? LinkSupport.httpsUpgrade(of: url) ?? url
+        }
+        return shown.scheme?.lowercased() == "https"
+    }
+
+    /// Plain http to a device on your own network is expected, so it isn't flagged red.
+    private var lockTint: Color {
+        if isSecureConnection || LinkSupport.isLocalNetworkHost(displayedURL) { return .secondary }
+        return .red
     }
 
     private var downloadErrorBinding: Binding<Bool> {
@@ -29,36 +66,53 @@ struct PreviewWindowView: View {
         )
     }
 
+    // MARK: Commands (single source of truth)
+
+    private var actions: PreviewActions {
+        PreviewActions(
+            canGoBack: viewModel.canStepBack,
+            canGoForward: viewModel.canGoForward,
+            isLoading: viewModel.isLoading,
+            javaScriptEnabled: viewModel.javaScriptEnabled,
+            goBack: { viewModel.goBack() },
+            goForward: { viewModel.goForward() },
+            reloadOrStop: { viewModel.isLoading ? viewModel.stop() : viewModel.reload() },
+            find: { showFindBar() },
+            findNext: { viewModel.find(forward: true) },
+            findPrevious: { viewModel.find(forward: false) },
+            zoomIn: { viewModel.zoomIn() },
+            zoomOut: { viewModel.zoomOut() },
+            actualSize: { viewModel.resetZoom() },
+            copyLink: { copyAddress() },
+            setJavaScript: { viewModel.setJavaScriptEnabled($0) },
+            editAddress: { beginEditingAddress() }
+        )
+    }
+
+    // MARK: Body
+
     var body: some View {
-        VStack(spacing: 0) {
-            toolbar
-            Divider().opacity(0.15)
-            if viewModel.isFindBarVisible {
-                findBar
-                Divider().opacity(0.15)
-            }
-            ZStack {
-                WebView(url: url, viewModel: viewModel)
+        ZStack {
+            WebView(url: url, viewModel: viewModel)
 
-                if viewModel.isLoading {
-                    ProgressView()
-                        .controlSize(.small)
-                        .padding(.top, 6)
-                        .frame(maxHeight: .infinity, alignment: .top)
-                }
-
-                if let error = viewModel.loadError {
-                    errorOverlay(error)
-                }
-            }
-            .alert("Download Failed", isPresented: downloadErrorBinding) {
-                Button("OK", role: .cancel) {}
-            } message: {
-                Text(viewModel.downloadError ?? "")
+            if let error = viewModel.loadError {
+                errorOverlay(error)
             }
         }
-        .background(.regularMaterial)
-        .background(shortcutButtons)
+        .overlay(alignment: .topTrailing) {
+            if viewModel.isFindBarVisible {
+                findBar.padding(12)
+                    .transition(.move(edge: .top).combined(with: .opacity))
+            }
+        }
+        .safeAreaInset(edge: .bottom, spacing: 0) { dock }
+        .animation(.easeOut(duration: 0.18), value: viewModel.isFindBarVisible)
+        .focusedSceneValue(\.previewActions, actions)
+        .alert("Download Failed", isPresented: downloadErrorBinding) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(viewModel.downloadError ?? "")
+        }
         .onReceive(viewModel.$title) { onTitleChange($0) }
         .alert(item: $viewModel.pendingDownload) { pending in
             let sourceHost = pending.sourceURL?.host ?? "this site"
@@ -74,86 +128,131 @@ struct PreviewWindowView: View {
             )
         }
     }
-    
-    // MARK: Find bar, zoom and shortcuts
 
-    private func showFindBar() {
-        viewModel.isFindBarVisible = true
-        DispatchQueue.main.async { findFieldFocused = true }
-    }
+    // MARK: Dock
 
-    private var findBar: some View {
-        HStack(spacing: 8) {
-            Image(systemName: "magnifyingglass")
-                .foregroundStyle(.secondary)
-            TextField("Find in page", text: $viewModel.findText)
-                .textFieldStyle(.plain)
-                .focused($findFieldFocused)
-                .onSubmit { viewModel.find(forward: true) }   // Return = next match
-                .onExitCommand { viewModel.closeFind() }      // Esc = close
-            if viewModel.findNotFound {
-                Text("Not found")
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(.orange)
-            }
-            toolbarButton(icon: "chevron.up", label: "Previous Match", enabled: !viewModel.findText.isEmpty) {
-                viewModel.find(forward: false)
-            }
-            toolbarButton(icon: "chevron.down", label: "Next Match", enabled: !viewModel.findText.isEmpty) {
-                viewModel.find(forward: true)
-            }
-            Button("Done") { viewModel.closeFind() }
-                .buttonStyle(.borderless)
-                .font(.system(size: 12, weight: .medium))
-        }
-        .font(.system(size: 12.5))
-        .padding(.horizontal, 14)
-        .padding(.vertical, 6)
-    }
+    /// The floating control bar along the bottom of the window.
+    private var dock: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "flame.fill")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(settings.tintColor)
+                .frame(width: 26, height: 30)
+                .help("Private: cookies, cache and history disappear when this window closes.")
+                .accessibilityLabel("Private window")
 
-    /// Shows the zoom level only when it isn't 100%. Click to reset.
-    @ViewBuilder
-    private var zoomBadge: some View {
-        if abs(viewModel.zoom - 1) > 0.001 {
-            let percent = Int((viewModel.zoom * 100).rounded())
-            Button { viewModel.resetZoom() } label: {
-                Text("\(percent)%")
-                    .font(.system(size: 10, weight: .bold, design: .rounded))
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 4)
-                    .background(Capsule().fill(.secondary.opacity(0.14)))
-            }
-            .buttonStyle(.plain)
-            .help("Zoom \(percent)%. Click to reset (⌘0).")
-            .accessibilityLabel("Zoom \(percent) percent. Reset")
-        }
-    }
+            DockButton(icon: "chevron.left", help: "Back (⌘[)", enabled: viewModel.canStepBack, action: actions.goBack)
+                .keyboardShortcut("[", modifiers: .command)
+            DockButton(icon: "chevron.right", help: "Forward (⌘])", enabled: viewModel.canGoForward, action: actions.goForward)
+                .keyboardShortcut("]", modifiers: .command)
 
-    /// Invisible buttons that only exist to carry keyboard shortcuts.
-    private var shortcutButtons: some View {
-        Group {
-            Button("Find") { showFindBar() }
+            addressField
+
+            if !viewModel.javaScriptEnabled {
+                Button { actions.setJavaScript(true) } label: { chip("JS off", tint: .orange) }
+                    .buttonStyle(.plain)
+                    .help("JavaScript is off. Click to turn it on and reload.")
+            }
+            if abs(viewModel.zoom - 1) > 0.001 {
+                let percent = Int((viewModel.zoom * 100).rounded())
+                Button(action: actions.actualSize) { chip("\(percent)%", tint: .secondary) }
+                    .buttonStyle(.plain)
+                    .help("Zoom \(percent)%. Click to reset (⌘0).")
+            }
+
+            DockButton(
+                icon: viewModel.isLoading ? "xmark" : "arrow.clockwise",
+                help: viewModel.isLoading ? "Stop Loading" : "Reload (⌘R)",
+                enabled: true,
+                action: actions.reloadOrStop
+            )
+            .keyboardShortcut("r", modifiers: .command)
+
+            DockButton(icon: "magnifyingglass", help: "Find in Page (⌘F)", enabled: true, action: actions.find)
                 .keyboardShortcut("f", modifiers: .command)
-            Button("Find Next") { viewModel.find(forward: true) }
-                .keyboardShortcut("g", modifiers: .command)
-            Button("Find Previous") { viewModel.find(forward: false) }
-                .keyboardShortcut("g", modifiers: [.command, .shift])
-            Button("Zoom In") { viewModel.zoomIn() }
-                .keyboardShortcut("=", modifiers: .command)
-            Button("Zoom In Plus") { viewModel.zoomIn() }
-                .keyboardShortcut("+", modifiers: .command)
-            Button("Zoom Out") { viewModel.zoomOut() }
-                .keyboardShortcut("-", modifiers: .command)
-            Button("Actual Size") { viewModel.resetZoom() }
-                .keyboardShortcut("0", modifiers: .command)
+
+            openMenu
+            moreMenu
         }
-        .frame(width: 0, height: 0)
-        .opacity(0)
-        .accessibilityHidden(true)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .frame(maxWidth: 820)
+        .liquidGlass(cornerRadius: 24, tint: settings.tintColor)
+        .padding(.horizontal, 16)
+        .padding(.top, 10)
+        .padding(.bottom, 12)
+        .frame(maxWidth: .infinity)
+        .background(Color(nsColor: .windowBackgroundColor))
     }
 
-    private var displayedURL: URL { viewModel.currentURL ?? url }
+    private func chip(_ text: String, tint: Color) -> some View {
+        Text(text)
+            .font(.system(size: 10.5, weight: .bold, design: .rounded))
+            .foregroundStyle(tint)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(Capsule().fill(tint.opacity(0.14)))
+    }
+
+    private var openMenu: some View {
+        Menu {
+            ForEach(BrowserDetector.installedBrowsers()) { browser in
+                Button {
+                    onOpenInRealBrowser(browser)
+                } label: {
+                    Label {
+                        Text(browser.name)
+                    } icon: {
+                        Image(nsImage: browser.icon)
+                    }
+                }
+            }
+        } label: {
+            Image(systemName: "arrow.up.forward.app")
+                .font(.system(size: 13, weight: .medium))
+                .accessibilityLabel("Open in another browser")
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .frame(width: 30, height: 30)
+        .help("Open in another browser")
+    }
+
+    private var moreMenu: some View {
+        Menu {
+            Toggle(isOn: Binding(
+                get: { viewModel.javaScriptEnabled },
+                set: { actions.setJavaScript($0) }
+            )) {
+                Label("JavaScript", systemImage: "curlybraces")
+            }
+
+            Divider()
+
+            Button(action: actions.zoomIn) { Label("Zoom In", systemImage: "plus.magnifyingglass") }
+                .keyboardShortcut("=", modifiers: .command)
+            Button(action: actions.zoomOut) { Label("Zoom Out", systemImage: "minus.magnifyingglass") }
+                .keyboardShortcut("-", modifiers: .command)
+            Button(action: actions.actualSize) { Label("Actual Size", systemImage: "1.magnifyingglass") }
+                .keyboardShortcut("0", modifiers: .command)
+
+            Divider()
+
+            Button(action: actions.copyLink) { Label("Copy Link", systemImage: "doc.on.doc") }
+        } label: {
+            Image(systemName: "ellipsis")
+                .font(.system(size: 13, weight: .semibold))
+                .accessibilityLabel("More")
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .frame(width: 30, height: 30)
+        .help("More")
+    }
+
+    // MARK: Address field
 
     /// The address with the host in bold and everything else dimmed, so a long
     /// path can't push the real host out of view. "https://" is left out (the
@@ -176,6 +275,121 @@ struct PreviewWindowView: View {
             + Text(full[range.upperBound...]).foregroundStyle(.secondary)
     }
 
+    /// Shows the address; click (or ⌘L) to type a new one. The field's
+    /// background fills with the interface colour as the page loads.
+    private var addressField: some View {
+        HStack(spacing: 8) {
+            Image(systemName: isSecureConnection ? "lock.fill" : "lock.open.fill")
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(lockTint)
+                .help(isSecureConnection ? "Secure connection (https)" : "Not encrypted (http)")
+
+            if isEditingAddress {
+                TextField("Type a web address", text: $addressDraft)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 12.5))
+                    .focused($addressFocused)
+                    .onSubmit { commitAddress() }
+                    .onExitCommand { cancelEditingAddress() }
+                    .onChange(of: addressFocused) { _, focused in
+                        if !focused { cancelEditingAddress() }
+                    }
+                    .onChange(of: addressDraft) { addressProblem = nil }
+                if let addressProblem {
+                    Text(addressProblem)
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(.orange)
+                        .lineLimit(1)
+                }
+            } else {
+                Button(action: actions.editAddress) {
+                    HStack(spacing: 0) {
+                        addressText
+                            .font(.system(size: 12.5))
+                            .lineLimit(1)
+                            .truncationMode(.tail)   // tail, so the host at the front is never the part that gets cut
+                        Spacer(minLength: 0)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .keyboardShortcut("l", modifiers: .command)
+                .help("\(displayedURL.absoluteString)\nClick to edit (⌘L)")
+                .accessibilityLabel("Address")
+                .accessibilityValue(displayedURL.absoluteString)
+                .accessibilityHint("Edit the address")
+
+                Button(action: actions.copyLink) {
+                    Image(systemName: didCopyAddress ? "checkmark" : "doc.on.doc")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(didCopyAddress ? Color.green : Color.secondary)
+                }
+                .buttonStyle(.plain)
+                .help("Copy link")
+                .accessibilityLabel(didCopyAddress ? "Link copied" : "Copy link")
+            }
+        }
+        .padding(.horizontal, 12)
+        .frame(height: 30)
+        .frame(maxWidth: .infinity)
+        .background(
+            GeometryReader { geo in
+                ZStack(alignment: .leading) {
+                    Capsule().fill(Color.primary.opacity(isEditingAddress ? 0.10 : 0.06))
+                    if viewModel.isLoading {
+                        Capsule()
+                            .fill(settings.tintColor.opacity(0.22))
+                            .frame(width: geo.size.width * max(viewModel.progress, 0.06))
+                            .animation(.easeOut(duration: 0.25), value: viewModel.progress)
+                    }
+                }
+            }
+        )
+        .overlay(
+            Capsule().strokeBorder(
+                isEditingAddress ? settings.tintColor.opacity(0.7) : Color.primary.opacity(0.06),
+                lineWidth: isEditingAddress ? 1.5 : 1
+            )
+        )
+    }
+
+    // MARK: Address editing
+
+    private func beginEditingAddress() {
+        addressDraft = displayedURL.absoluteString
+        addressProblem = nil
+        isEditingAddress = true
+        DispatchQueue.main.async {
+            addressFocused = true
+            // Select everything so typing replaces the old address.
+            DispatchQueue.main.async {
+                NSApp.sendAction(#selector(NSResponder.selectAll(_:)), to: nil, from: nil)
+            }
+        }
+    }
+
+    private func cancelEditingAddress() {
+        isEditingAddress = false
+        addressProblem = nil
+    }
+
+    /// Opens what was typed, in this same private window. Only web addresses
+    /// are accepted; http is upgraded to https like any other preview link.
+    private func commitAddress() {
+        guard let target = LinkSupport.webAddress(from: addressDraft) else {
+            addressProblem = "Not a web address"
+            return
+        }
+        if let reason = LinkSupport.previewUnavailableReason(for: target) {
+            addressProblem = reason
+            return
+        }
+        isEditingAddress = false
+        addressProblem = nil
+        viewModel.loadError = nil
+        viewModel.load(original: target)
+    }
+
     private func copyAddress() {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(displayedURL.absoluteString, forType: .string)
@@ -185,15 +399,60 @@ struct PreviewWindowView: View {
         }
     }
 
+    // MARK: Find in page
+
+    private func showFindBar() {
+        viewModel.isFindBarVisible = true
+        DispatchQueue.main.async { findFieldFocused = true }
+    }
+
+    /// A glass pill in the top corner, instead of a full-width bar that pushes the page down.
+    private var findBar: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "magnifyingglass")
+                .foregroundStyle(.secondary)
+            TextField("Find in page", text: $viewModel.findText)
+                .textFieldStyle(.plain)
+                .focused($findFieldFocused)
+                .frame(width: 170)
+                .onSubmit { actions.findNext() }          // Return = next match
+                .onExitCommand { viewModel.closeFind() }   // Esc = close
+            if viewModel.findNotFound {
+                Text("Not found")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.orange)
+            }
+            Button(action: actions.findPrevious) { Image(systemName: "chevron.up") }
+                .keyboardShortcut("g", modifiers: [.command, .shift])
+                .disabled(viewModel.findText.isEmpty)
+                .help("Previous Match (⇧⌘G)")
+            Button(action: actions.findNext) { Image(systemName: "chevron.down") }
+                .keyboardShortcut("g", modifiers: .command)
+                .disabled(viewModel.findText.isEmpty)
+                .help("Next Match (⌘G)")
+            Button { viewModel.closeFind() } label: { Image(systemName: "xmark.circle.fill") }
+                .help("Close (Esc)")
+        }
+        .buttonStyle(.plain)
+        .font(.system(size: 12.5))
+        .padding(.horizontal, 12)
+        .padding(.vertical, 7)
+        .liquidGlass(cornerRadius: 16)
+    }
+
+    // MARK: Error screen
+
     private func errorOverlay(_ error: PreviewLoadError) -> some View {
-        VStack(spacing: 16) {
+        VStack(spacing: 18) {
             Image(systemName: error.systemImage)
-                .font(.system(size: 44, weight: .medium))
+                .font(.system(size: 30, weight: .medium))
                 .foregroundStyle(.orange)
+                .frame(width: 68, height: 68)
+                .background(Circle().fill(Color.orange.opacity(0.14)))
 
             VStack(spacing: 6) {
                 Text(error.title)
-                    .font(.system(size: 18, weight: .semibold))
+                    .font(.system(size: 17, weight: .semibold))
                 Text(error.message)
                     .font(.system(size: 13))
                     .foregroundStyle(.secondary)
@@ -204,15 +463,12 @@ struct PreviewWindowView: View {
 
             HStack(spacing: 10) {
                 if error.canRetry {
-                    Button{
+                    Button {
                         viewModel.retryOriginalLoad(url)
                     } label: {
                         Label("Try Again", systemImage: "arrow.clockwise")
-                            .font(.system(size: 12.5, weight: .medium))
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 8)
                     }
-                    .buttonStyle(.borderedProminent)
+                    .glassButton(prominent: true)
                 }
 
                 Menu {
@@ -223,135 +479,43 @@ struct PreviewWindowView: View {
                     }
                 } label: {
                     Label("Open in Browser Instead", systemImage: "arrow.up.forward.app")
-                        .font(.system(size: 12.5, weight: .medium))
                 }
                 .menuStyle(.borderlessButton)
                 .fixedSize()
             }
+            .controlSize(.large)
         }
         .padding(32)
-        .background(
-            RoundedRectangle(cornerRadius: 20, style: .continuous)
-                .fill(.regularMaterial)
-        )
+        .liquidGlass(cornerRadius: 24)
         .padding(40)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color(nsColor: .windowBackgroundColor))
     }
+}
 
-    private var toolbar: some View {
-        HStack(spacing: 12) {
-            HStack(spacing: 6) {
-                toolbarButton(icon: "chevron.left", label: "Back", enabled: viewModel.canGoBack) {
-                    viewModel.goBack()
-                }
-                toolbarButton(icon: "chevron.right", label: "Forward", enabled: viewModel.canGoForward) {
-                    viewModel.goForward()
-                }
-                toolbarButton(icon: "arrow.clockwise", label: "Reload", enabled: true) {
-                    viewModel.reload()
-                }
-            }
+/// A round icon button for the dock, with a hover highlight.
+private struct DockButton: View {
+    let icon: String
+    let help: String
+    let enabled: Bool
+    let action: () -> Void
 
-            HStack(spacing: 6) {
-                Image(systemName: isSecureConnection ? "lock.fill" : "lock.open.fill")
-                    .font(.system(size: 9))
-                    .foregroundStyle(isSecureConnection ? Color.secondary : Color.red)
-                addressText
-                    .font(.system(size: 11.5))
-                    .lineLimit(1)
-                    .truncationMode(.tail)   // tail, so the host at the front is never the part that gets cut
-                    .help(displayedURL.absoluteString)
-                Button(action: copyAddress) {
-                    Image(systemName: didCopyAddress ? "checkmark" : "doc.on.doc")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(didCopyAddress ? Color.green : Color.secondary)
-                }
-                .buttonStyle(.plain)
-                .help("Copy link")
-                .accessibilityLabel(didCopyAddress ? "Link copied" : "Copy link")
-            }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 5)
-            .background(
-                Capsule().fill(.secondary.opacity(0.1))
-            )
-            .frame(maxWidth: .infinity)
+    @State private var isHovering = false
 
-            HStack(spacing: 6) {
-                toolbarButton(icon: "magnifyingglass", label: "Find in Page (⌘F)", enabled: true) {
-                    showFindBar()
-                }
-                zoomBadge
-                jsToggle
-                ephemeralBadge
-
-                Menu {
-                    ForEach(BrowserDetector.installedBrowsers()) { browser in
-                        Button(browser.name) {
-                            onOpenInRealBrowser(browser)
-                        }
-                    }
-                } label: {
-                    Image(systemName: "arrow.up.forward.app")
-                        .font(.system(size: 12, weight: .medium))
-                        .accessibilityLabel("Open in another browser")
-                }
-                .menuStyle(.borderlessButton)
-                .fixedSize()
-                .help("Open in another browser")
-            }
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-    }
-
-    /// Turns page JavaScript on/off for this preview (and reloads). Starts
-    /// from the "Allow JavaScript in Quick Preview" preference.
-    private var jsToggle: some View {
-        let on = viewModel.javaScriptEnabled
-        let tint: Color = on ? .secondary : .orange
-        return Button {
-            viewModel.setJavaScriptEnabled(!on)
-        } label: {
-            Text("JS")
-                .font(.system(size: 10, weight: .bold, design: .rounded))
-                .strikethrough(!on)
-                .foregroundStyle(tint)
-                .padding(.horizontal, 7)
-                .padding(.vertical, 4)
-                .background(Capsule().fill(tint.opacity(0.14)))
-        }
-        .buttonStyle(.plain)
-        .help(on ? "JavaScript is on. Click to turn it off and reload." : "JavaScript is off. Click to turn it on and reload.")
-        .accessibilityLabel("JavaScript")
-        .accessibilityValue(on ? "On" : "Off")
-    }
-
-    private var ephemeralBadge: some View {
-        HStack(spacing: 4) {
-            Image(systemName: "flame.fill")
-                .font(.system(size: 9))
-            Text("Ephemeral")
-                .font(.system(size: 10, weight: .semibold))
-        }
-        .foregroundStyle(settings.tintColor)
-        .padding(.horizontal, 8)
-        .padding(.vertical, 4)
-        .background(
-            Capsule().fill(settings.tintColor.opacity(0.14))
-        )
-    }
-
-    private func toolbarButton(icon: String, label: String, enabled: Bool, action: @escaping () -> Void) -> some View {
+    var body: some View {
         Button(action: action) {
             Image(systemName: icon)
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(enabled ? .primary : .tertiary)
-                .frame(width: 26, height: 26)
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(enabled ? Color.primary : Color.secondary.opacity(0.5))
+                .frame(width: 30, height: 30)
+                .background(Circle().fill(Color.primary.opacity(isHovering && enabled ? 0.10 : 0)))
+                .contentShape(Circle())
         }
         .buttonStyle(.plain)
         .disabled(!enabled)
-        .accessibilityLabel(label)
-        .help(label)
+        .onHover { isHovering = $0 }
+        .help(help)
+        .accessibilityLabel(help)
     }
 }
 
@@ -363,6 +527,8 @@ final class PreviewViewModel: ObservableObject {
     @Published var canGoForward = false
     @Published var currentURL: URL?
     @Published var title = ""
+    /// 0…1 while a page loads.
+    @Published var progress: Double = 0
 
     /// Starts from the preference; the toolbar's JS button flips it per preview.
     @Published var javaScriptEnabled = AppSettings.shared.previewJavaScriptEnabled
@@ -442,6 +608,10 @@ final class PreviewViewModel: ObservableObject {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] in self?.currentURL = $0 }
             .store(in: &observers)
+        webView.publisher(for: \.estimatedProgress)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] in self?.progress = $0 }
+            .store(in: &observers)
         webView.publisher(for: \.title)
             .receive(on: DispatchQueue.main)
             .sink { [weak self] in self?.title = $0 ?? "" }
@@ -456,9 +626,43 @@ final class PreviewViewModel: ObservableObject {
             .store(in: &observers)
     }
 
-    func goBack() { webView?.goBack() }
+    func stop() {
+        webView?.stopLoading()
+        isLoading = false
+    }
+    /// True while an error screen is covering the page the web view still holds.
+    /// A failed or refused navigation never enters the history, so that page is
+    /// the one before the error: Back should return to IT, not one step past it.
+    private var isShowingErrorOverPreviousPage: Bool {
+        guard loadError != nil, let current = webView?.url else { return false }
+        return current != failedURL
+    }
+
+    /// Whether Back does anything: there is history to go back through, or an
+    /// error screen to close.
+    var canStepBack: Bool { canGoBack || isShowingErrorOverPreviousPage }
+
+    func goBack() {
+        if isShowingErrorOverPreviousPage {
+            // Just close the error; the earlier page is still loaded underneath.
+            stopUpgradeWatchdog()
+            isLoading = false
+            failedURL = nil
+            loadError = nil
+            return
+        }
+        webView?.goBack()
+    }
     func goForward() { webView?.goForward() }
     func reload() {
+        // After an error, the web view still holds the PREVIOUS page (a failed or
+        // refused navigation never replaces it), so webView.reload() would
+        // silently go back to that page. Retry the address that failed instead.
+        if loadError != nil, let failed = failedURL {
+            loadError = nil
+            load(original: failed)
+            return
+        }
         loadError = nil
         webView?.reload()
     }
@@ -473,9 +677,33 @@ final class PreviewViewModel: ObservableObject {
     /// Retries the ORIGINAL url, not just webView.reload() — important
     /// because reload() on a page that never successfully loaded (e.g. a
     /// DNS failure) can sometimes no-op rather than actually retry.
+    /// The address most recently asked for (the original link, or one typed
+    /// into the address field). "Try Again" reloads this, not the first link.
+    private(set) var requestedURL: URL?
+
     func retryOriginalLoad(_ url: URL) {
         loadError = nil
-        load(original: url)
+        // The page that failed, which may be a link clicked inside the page,
+        // not the address the window started with.
+        load(original: failedURL ?? requestedURL ?? url)
+    }
+
+    /// The address that failed while `loadError` is showing, or nil if it
+    /// isn't known (or if the failure was the https upgrade, which retries the
+    /// original http address).
+    @Published private(set) var failedURL: URL?
+
+    /// Shows an error screen for `failedURL`.
+    func showError(_ error: PreviewLoadError, failedURL: URL?) {
+        self.failedURL = failedURL
+        loadError = error
+    }
+
+    /// Shows the error screen for a failed navigation, remembering which address failed.
+    func showTransportError(_ error: Error) {
+        let result = self.error(for: error)
+        let failing = (error as NSError).userInfo[NSURLErrorFailingURLErrorKey] as? URL
+        showError(result, failedURL: isUpgradeFailure(error) ? nil : failing)
     }
 
     /// How long the https version of an http link gets to start loading. Sites
@@ -488,6 +716,7 @@ final class PreviewViewModel: ObservableObject {
     /// is no fallback to http, so if the https version doesn't start loading in
     /// time, the "No Secure Version Found" screen is shown.
     func load(original url: URL) {
+        requestedURL = url
         upgradeWatchdog?.cancel()
         let target = LinkSupport.httpsUpgrade(of: url) ?? url
         upgradedFrom = target == url ? nil : url
@@ -505,7 +734,7 @@ final class PreviewViewModel: ObservableObject {
             guard let self, let original = self.upgradedFrom else { return }
             self.webView?.stopLoading()   // reports "cancelled", which is ignored
             self.isLoading = false
-            self.loadError = .upgradeFailed(original: original)
+            self.showError(.upgradeFailed(original: original), failedURL: nil)
         }
         upgradeWatchdog = watchdog
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.upgradeTimeout, execute: watchdog)
@@ -523,13 +752,17 @@ final class PreviewViewModel: ObservableObject {
     /// The error to show for a failed load. If it was the https upgrade of the
     /// original address that failed, say so, instead of a generic network error.
     func error(for error: Error) -> PreviewLoadError {
-        if let original = upgradedFrom,
-           let failing = (error as NSError).userInfo[NSURLErrorFailingURLErrorKey] as? URL,
-           failing.scheme?.lowercased() == "https",
-           failing.host?.lowercased() == original.host?.lowercased() {
+        if isUpgradeFailure(error), let original = upgradedFrom {
             return .upgradeFailed(original: original)
         }
         return .transport(error)
+    }
+
+    private func isUpgradeFailure(_ error: Error) -> Bool {
+        guard let original = upgradedFrom,
+              let failing = (error as NSError).userInfo[NSURLErrorFailingURLErrorKey] as? URL else { return false }
+        return failing.scheme?.lowercased() == "https"
+            && failing.host?.lowercased() == original.host?.lowercased()
     }
 }
 
@@ -904,7 +1137,7 @@ struct WebView: NSViewRepresentable {
             viewModel.isLoading = false
             if !isIgnorableError(error) {
                 viewModel.stopUpgradeWatchdog()
-                viewModel.loadError = viewModel.error(for: error)
+                viewModel.showTransportError(error)
             }
         }
 
@@ -924,7 +1157,7 @@ struct WebView: NSViewRepresentable {
             viewModel.isLoading = false
             if !isIgnorableError(error) {
                 viewModel.stopUpgradeWatchdog()
-                viewModel.loadError = viewModel.error(for: error)
+                viewModel.showTransportError(error)
             }
         }
 
@@ -952,9 +1185,9 @@ struct WebView: NSViewRepresentable {
                !Self.statusesThatStillRender.contains(httpResponse.statusCode) {
                 DispatchQueue.main.async {
                     self.viewModel.isLoading = false
-                    self.viewModel.loadError = .httpStatus(
-                        httpResponse.statusCode,
-                        url: httpResponse.url
+                    self.viewModel.showError(
+                        .httpStatus(httpResponse.statusCode, url: httpResponse.url),
+                        failedURL: httpResponse.url
                     )
                 }
                 decisionHandler(.cancel)

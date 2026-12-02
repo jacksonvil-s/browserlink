@@ -80,4 +80,38 @@ enum LinkSupport {
             return "Quick Preview only opens web links."
         }
     }
+
+    /// Turns what someone typed in the address field into a web address, or nil
+    /// if it isn't one. Only http and https are accepted (no "javascript:",
+    /// "file:", "mailto:" and so on), and spaces are refused, since there is no
+    /// search here. Without a scheme, https is assumed, except for local-network
+    /// hosts like "localhost:3000", which get http.
+    static func webAddress(from input: String) -> URL? {
+        let text = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, !text.contains(where: { $0.isWhitespace }) else { return nil }
+
+        let candidate: String
+        if let range = text.range(of: "://") {
+            let scheme = text[..<range.lowerBound].lowercased()
+            guard scheme == "http" || scheme == "https" else { return nil }
+            candidate = text
+        } else {
+            // "host:8080/path" has a colon but is still an address; "javascript:x" and "mailto:x" are not.
+            if let colon = text.firstIndex(of: ":") {
+                let afterColon = text[text.index(after: colon)...]
+                let digits = afterColon.prefix(while: { $0.isNumber })
+                let rest = afterColon.dropFirst(digits.count)
+                guard !digits.isEmpty, rest.isEmpty || "/?#".contains(rest.first!) else { return nil }
+            }
+            // Called directly (not passed to map) so it stays on the main actor.
+            if let https = URL(string: "https://" + text), isLocalNetworkHost(https) {
+                candidate = "http://" + text
+            } else {
+                candidate = "https://" + text
+            }
+        }
+
+        guard let url = URL(string: candidate), let host = url.host, !host.isEmpty else { return nil }
+        return url
+    }
 }

@@ -69,7 +69,7 @@ struct PreferencesView: View {
                 Label("Quit BrowserLink", systemImage: "power")
                     .frame(maxWidth: .infinity)
             }
-            .buttonStyle(.bordered)
+            .glassButton()
             .tint(.red)
             .padding(12)
         }
@@ -248,6 +248,7 @@ private extension View {
             .contentMargins(.horizontal, 28, for: .scrollContent)
             .contentMargins(.vertical, 20, for: .scrollContent)
             .environment(\.defaultMinListRowHeight, 36)
+            .glassButton()
     }
 }
 
@@ -296,8 +297,8 @@ private struct GeneralPane: View {
 
             Section {
                 Picker(selection: $settings.appMode) {
-                    ForEach(AppMode.allCases) { mode in
-                        Label(mode.label, systemImage: mode.icon).tag(mode)
+                    ForEach(AppMode.allCases) { option in
+                        Label(option.label, systemImage: option.icon).tag(option)
                     }
                 } label: {
                     RowLabel("When a link opens", symbol: "cursorarrow.click.2", tint: .blue)
@@ -334,12 +335,11 @@ private struct ChooserPane: View {
                 } label: {
                     RowLabel("Browser layout", symbol: "square.grid.2x2.fill", tint: .indigo)
                 }
-                .pickerStyle(.segmented)
                 .disabled(settings.appMode == .preview)
 
                 Picker(selection: $settings.chooserSize) {
-                    ForEach(ChooserSize.allCases) { size in
-                        Label(size.label, systemImage: size.icon).tag(size)
+                    ForEach(ChooserSize.allCases) { option in
+                        Label(option.label, systemImage: option.icon).tag(option)
                     }
                 } label: {
                     RowLabel("Window size", symbol: "arrow.up.left.and.arrow.down.right", tint: .cyan)
@@ -354,8 +354,8 @@ private struct ChooserPane: View {
 
             Section {
                 Picker(selection: $settings.chooserScreen) {
-                    ForEach(ChooserScreen.allCases) { screen in
-                        Label(screen.label, systemImage: screen.icon).tag(screen)
+                    ForEach(ChooserScreen.allCases) { option in
+                        Label(option.label, systemImage: option.icon).tag(option)
                     }
                 } label: {
                     RowLabel("Show chooser on", symbol: "display", tint: .blue)
@@ -908,8 +908,8 @@ private struct UpdatesPane: View {
                     }
 
                 Picker(selection: $checkFrequency) {
-                    ForEach(CheckFrequency.allCases) { frequency in
-                        Label(frequency.label, systemImage: frequency.icon).tag(frequency)
+                    ForEach(CheckFrequency.allCases) { option in
+                        Label(option.label, systemImage: option.icon).tag(option)
                     }
                 } label: {
                     RowLabel("Frequency", symbol: "clock.fill", tint: .blue)
@@ -928,8 +928,8 @@ private struct UpdatesPane: View {
 
             Section {
                 Picker(selection: $settings.updateChannel) {
-                    ForEach(UpdateChannel.allCases) { channel in
-                        Label(channel.label, systemImage: channel.icon).tag(channel)
+                    ForEach(UpdateChannel.allCases) { option in
+                        Label(option.label, systemImage: option.icon).tag(option)
                     }
                 } label: {
                     RowLabel("Update Channel", symbol: "flask.fill", tint: .purple)
@@ -1043,7 +1043,7 @@ private struct AboutPane: View {
                 Link(destination: repo) {
                     Label("View on GitHub", systemImage: "chevron.left.forwardslash.chevron.right")
                 }
-                .buttonStyle(.bordered)
+                .glassButton()
             }
 
             VStack(spacing: 3) {

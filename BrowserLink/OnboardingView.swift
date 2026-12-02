@@ -94,14 +94,7 @@ struct OnboardingView: View {
             footer
         }
         .frame(minWidth: 600, idealWidth: 640, minHeight: 560, idealHeight: 620)
-        .background(
-            ZStack {
-                RoundedRectangle(cornerRadius: 26, style: .continuous)
-                    .fill(.ultraThinMaterial)
-                RoundedRectangle(cornerRadius: 26, style: .continuous)
-                    .fill(settings.tintColor.opacity(0.06))
-            }
-        )
+        .liquidGlass(cornerRadius: 26, tint: settings.tintColor)
         .overlay(
             RoundedRectangle(cornerRadius: 26, style: .continuous)
                 .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
@@ -223,7 +216,7 @@ struct OnboardingView: View {
             Button("Set BrowserLink as default browser...") {
                 promptSetDefaultBrowser()
             }
-            .buttonStyle(.borderedProminent)
+            .glassButton(prominent: true)
 
             DefaultBrowserStatusLabel()
             
@@ -278,7 +271,6 @@ struct OnboardingView: View {
                                 Label(layout.label, systemImage: layout.icon).tag(layout)
                             }
                         }
-                        .pickerStyle(.segmented)
                         .labelsHidden()
                         .fixedSize()
                     }
@@ -505,7 +497,7 @@ struct OnboardingView: View {
                     goTo(step: nextStep)
                 }
             }
-            .buttonStyle(.borderedProminent)
+            .glassButton(prominent: true)
             .keyboardShortcut(.defaultAction)
         }
         .padding(.horizontal, 24)
