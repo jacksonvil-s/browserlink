@@ -1,5 +1,7 @@
 #!/bin/bash
-set -euo pipefail
+set -Eeuo pipefail
+# If anything fails without its own message, say where instead of just stopping.
+trap 'echo; echo "❌ Stopped unexpectedly at line $LINENO: $BASH_COMMAND"' ERR
 
 # ============================================================================
 # BrowserLink release script
@@ -86,9 +88,10 @@ find_sparkle_bin() {
     ls -dt "$HOME"/Library/Developer/Xcode/DerivedData/*/SourcePackages/artifacts/sparkle/Sparkle/bin \
            "$HOME"/Downloads/Sparkle*/bin 2>/dev/null | while read -r dir; do
         [ -x "$dir/generate_appcast" ] && { echo "$dir"; break; }
-    done
+    done || true
+    return 0
 }
-SPARKLE_BIN="$(find_sparkle_bin | head -n 1)"
+SPARKLE_BIN="$(find_sparkle_bin | head -n 1 || true)"
 if [ -z "$SPARKLE_BIN" ]; then
     ask "   Where is your Sparkle tools folder (the one containing generate_appcast)?"
     SPARKLE_BIN="${REPLY_TEXT/#\~/$HOME}"
@@ -113,7 +116,7 @@ fi
 APP="${APP//\\ / }"; APP="${APP%\'}"; APP="${APP#\'}"; APP="${APP%\"}"; APP="${APP#\"}"; APP="${APP/#\~/$HOME}"; APP="${APP%/}"
 PLIST="$APP/Contents/Info.plist"
 [ -f "$PLIST" ] || fail "That is not an app: $APP"
-plist() { /usr/libexec/PlistBuddy -c "Print :$1" "$PLIST"; }
+plist() { /usr/libexec/PlistBuddy -c "Print :$1" "$PLIST" 2>/dev/null || fail "'$1' is missing from the app's Info.plist"; }
 
 DETECTED="$(plist CFBundleShortVersionString)"
 VERSION="${1:-}"
@@ -138,7 +141,7 @@ if git rev-parse "$TAG" >/dev/null 2>&1 || gh release view "$TAG" >/dev/null 2>&
     fail "$TAG already exists."
 fi
 grep -q "<sparkle:shortVersionString>$VERSION<" appcast.xml && fail "appcast.xml already lists $VERSION."
-HIGHEST="$(grep -o '<sparkle:version>[0-9]*' appcast.xml | sed 's/.*>//' | sort -n | tail -n 1)"
+HIGHEST="$(grep -o '<sparkle:version>[0-9]*' appcast.xml | sed 's/.*>//' | sort -n | tail -n 1 || true)"
 [ "$BUILD" -gt "${HIGHEST:-0}" ] 2>/dev/null || fail "Build number $BUILD must be higher than the last release ($HIGHEST). Raise it in Xcode and rebuild."
 [ "$APP_KEY" = "$KEYCHAIN_KEY" ] || fail "The app's Sparkle public key doesn't match the key in your keychain, so updates would be rejected."
 [ -d "$APP/Contents/Frameworks/Sparkle.framework" ] || fail "Sparkle.framework is missing from the app."
@@ -190,6 +193,7 @@ cp appcast.xml "$SCRATCH/appcast.xml"
 cp "$ZIP" "$SCRATCH/"
 cp "$NOTES" "$SCRATCH/BrowserLink-$TAG.md"
 "$SPARKLE_BIN/generate_appcast" \
+    --maximum-versions 0 \
     --download-url-prefix "https://github.com/$REPO/releases/download/$TAG/" \
     --release-notes-url-prefix "https://raw.githubusercontent.com/$REPO/main/$FOLDER/" \
     "$SCRATCH"
