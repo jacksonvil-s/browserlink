@@ -36,9 +36,6 @@ ask() {  # ask "Question" "default" -> answer in $REPLY_TEXT
     else read -r -p "$prompt: " REPLY_TEXT; fi
 }
 
-SPARKLE_VERSION="2.6.4"
-SPARKLE_TOOLS_DIR="${SPARKLE_TOOLS_DIR:-$HOME/.cache/browserlink-sparkle-$SPARKLE_VERSION}"
-
 echo "BrowserLink release"
 
 # ---- Check your setup (before asking anything) ----
@@ -51,30 +48,55 @@ ok "GitHub: logged in, repo $REPO"
 [ "$(git rev-parse --abbrev-ref HEAD)" = "main" ] || fail "Switch to main first."
 git fetch origin main --quiet || fail "Could not reach GitHub."
 [ -z "$(git rev-list HEAD..origin/main)" ] || fail "GitHub has changes you don't have yet. Run: git pull"
+LEFT_ALONE=0
 if [ -n "$(git status --porcelain)" ]; then
-    echo "   You have changes that aren't committed yet (probably the code for this release):"
+    echo "   You have changes that aren't committed:"
     git status --short | sed 's/^/     /'
-    read -r -p "   Commit all of them now, as part of this release? [y/N] " commit_all
-    [ "$commit_all" = "y" ] || fail "Commit or stash your changes first, then run this again."
-    ask "   Commit message" "Update BrowserLink"
-    git add -A
-    git commit -q -m "$REPLY_TEXT"
+    echo "   [l] Leave them alone (the release commit will only hold the release files)"
+    echo "   [c] Commit all of them now, as part of this release"
+    echo "   [q] Quit"
+    read -r -p "   Choose [l/c/q]: " choice
+    case "${choice:-l}" in
+        c) ask "   Commit message" "Update BrowserLink"
+           git add -A
+           git commit -q -m "$REPLY_TEXT" ;;
+        l) LEFT_ALONE=1
+           if ! git diff --quiet -- appcast.xml README.md || ! git diff --cached --quiet -- appcast.xml README.md; then
+               echo "   ⚠️  appcast.xml or README.md has your own edits; they will be included in the release commit."
+           fi ;;
+        *) echo "Cancelled."; exit 0 ;;
+    esac
 fi
-ok "Git: on main, nothing left uncommitted"
+if [ "$LEFT_ALONE" = 1 ]; then ok "Git: on main (your other changes are left alone)"
+else ok "Git: on main, nothing left uncommitted"; fi
 
 [ -f appcast.xml ] || fail "appcast.xml not found in the repo root."
 [ -f README.md ] || fail "README.md not found in the repo root."
 ok "appcast.xml and README.md found"
 
-if [ ! -x "$SPARKLE_TOOLS_DIR/bin/generate_appcast" ]; then
-    echo "   Downloading Sparkle $SPARKLE_VERSION tools..."
-    mkdir -p "$SPARKLE_TOOLS_DIR"
-    curl -fsSL "https://github.com/sparkle-project/Sparkle/releases/download/$SPARKLE_VERSION/Sparkle-$SPARKLE_VERSION.tar.xz" \
-        | tar -xJ -C "$SPARKLE_TOOLS_DIR" || fail "Could not download the Sparkle tools."
+# Find your own copy of Sparkle's tools (no downloading). Set SPARKLE_BIN to
+# the folder holding generate_appcast to skip the search.
+find_sparkle_bin() {
+    local dir
+    for dir in "${SPARKLE_BIN:-}" /tmp/sparkle-tools/bin "$HOME/.sparkle/bin" \
+               "$(dirname "$(command -v generate_appcast 2>/dev/null || true)")"; do
+        [ -n "$dir" ] && [ -x "$dir/generate_appcast" ] && { echo "$dir"; return; }
+    done
+    # Xcode keeps Sparkle's tools inside its Swift package artifacts.
+    ls -dt "$HOME"/Library/Developer/Xcode/DerivedData/*/SourcePackages/artifacts/sparkle/Sparkle/bin \
+           "$HOME"/Downloads/Sparkle*/bin 2>/dev/null | while read -r dir; do
+        [ -x "$dir/generate_appcast" ] && { echo "$dir"; break; }
+    done
+}
+SPARKLE_BIN="$(find_sparkle_bin | head -n 1)"
+if [ -z "$SPARKLE_BIN" ]; then
+    ask "   Where is your Sparkle tools folder (the one containing generate_appcast)?"
+    SPARKLE_BIN="${REPLY_TEXT/#\~/$HOME}"
 fi
-KEYCHAIN_KEY="$("$SPARKLE_TOOLS_DIR/bin/generate_keys" -p 2>/dev/null || true)"
+[ -x "$SPARKLE_BIN/generate_appcast" ] || fail "generate_appcast not found in $SPARKLE_BIN"
+KEYCHAIN_KEY="$("$SPARKLE_BIN/generate_keys" -p 2>/dev/null || true)"
 [ -n "$KEYCHAIN_KEY" ] || fail "No Sparkle signing key in your keychain (generate_keys found none)."
-ok "Sparkle tools and signing key ready"
+ok "Sparkle tools ($SPARKLE_BIN) and signing key ready"
 
 # ---- Questions ----
 echo
@@ -167,7 +189,7 @@ trap 'rm -rf "$SCRATCH"' EXIT
 cp appcast.xml "$SCRATCH/appcast.xml"
 cp "$ZIP" "$SCRATCH/"
 cp "$NOTES" "$SCRATCH/BrowserLink-$TAG.md"
-"$SPARKLE_TOOLS_DIR/bin/generate_appcast" \
+"$SPARKLE_BIN/generate_appcast" \
     --download-url-prefix "https://github.com/$REPO/releases/download/$TAG/" \
     --release-notes-url-prefix "https://raw.githubusercontent.com/$REPO/main/$FOLDER/" \
     "$SCRATCH"
@@ -207,12 +229,13 @@ PYEOF
 # ---- 5. Commit and publish ----
 step "5/5 Review"
 git add "$FOLDER" appcast.xml README.md
-git status --short
+echo "Release commit will contain:"
+git diff --cached --name-only -- "$FOLDER" appcast.xml README.md | sed 's/^/  /'
 echo
 read -r -p "Commit, push and publish $TAG? [y/N] " answer
-[ "$answer" = "y" ] || { echo "Cancelled. Nothing was pushed (files are staged; run 'git reset' to undo)."; exit 0; }
+[ "$answer" = "y" ] || { echo "Cancelled. Nothing was pushed (release files are staged; run 'git reset' to unstage)."; exit 0; }
 
-git commit -m "Release $VERSION"
+git commit -m "Release $VERSION" -- "$FOLDER" appcast.xml README.md
 # A draft first, so the zip is uploaded before the appcast points to it.
 gh release create "$TAG" "$ZIP" --draft --target main \
     --title "BrowserLink $VERSION" --notes-file "$NOTES"
