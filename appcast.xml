@@ -3,6 +3,16 @@
     <channel>
         <title>BrowserLink</title>
         <item>
+            <title>2.0.1-rc.1</title>
+            <pubDate>Wed, 09 Dec 2026 21:02:39 +0800</pubDate>
+            <sparkle:version>21</sparkle:version>
+            <sparkle:shortVersionString>2.0.1-rc.1</sparkle:shortVersionString>
+            <sparkle:channel>rc</sparkle:channel>
+            <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+            <sparkle:releaseNotesLink>https://raw.githubusercontent.com/jacksonvil-s/browserlink/main/releases/v2.0.1-rc.1/notes.md</sparkle:releaseNotesLink>
+            <enclosure url="https://github.com/jacksonvil-s/browserlink/releases/download/v2.0.1-rc.1/BrowserLink-v2.0.1-rc.1.zip" length="2679984" type="application/octet-stream" sparkle:edSignature="o9srSTrUGqMxlXF1pja2rUfZ1c+AUPbPN77juYB+MBIvx7MCERmErHBOFoAPlE9ZJTWXxMkT7k+0hhr/3xWNDg=="/>
+        </item>
+        <item>
             <title>2.0.0</title>
             <pubDate>Wed, 09 Dec 2026 20:25:20 +0800</pubDate>
             <sparkle:version>20</sparkle:version>
