@@ -126,6 +126,26 @@ if [ -z "$VERSION" ]; then
 fi
 VERSION="${VERSION#v}"
 TAG="v$VERSION"
+
+echo
+echo "What kind of release is this?"
+echo "  [1] Release (stable): everyone gets it"
+echo "  [2] RC (release candidate): only users on the RC or Beta channel"
+echo "  [3] Beta: only users on the Beta channel"
+read -r -p "Choose [1/2/3]: " kind
+case "$kind" in
+    1) CHANNEL=""; KIND_NAME="release" ;;
+    2) CHANNEL="rc"; KIND_NAME="rc" ;;
+    3) CHANNEL="beta"; KIND_NAME="beta" ;;
+    *) echo "Cancelled."; exit 0 ;;
+esac
+
+# Keep the version name and the kind in step with each other.
+case "$KIND_NAME" in
+    release) case "$VERSION" in *-*) fail "A release version can't have a suffix like -rc or -beta (you chose $VERSION)." ;; esac ;;
+    rc)      case "$VERSION" in *-rc*) ;; *) fail "An RC version must look like 2.0.0-rc.1 (you chose $VERSION)." ;; esac ;;
+    beta)    case "$VERSION" in *-beta*) ;; *) fail "A beta version must look like 2.0.0-beta.1 (you chose $VERSION)." ;; esac ;;
+esac
 FOLDER="releases/$TAG"
 ZIP="$FOLDER/BrowserLink-$TAG.zip"
 NOTES="$FOLDER/notes.md"
@@ -153,8 +173,9 @@ else echo "   ⚠️  The app is unsigned or its signature doesn't verify (fine 
 echo
 echo "Ready to release BrowserLink $VERSION from:"
 echo "  $APP"
-read -r -p "Start? [y/N] " go
-[ "$go" = "y" ] || { echo "Cancelled."; exit 0; }
+echo "  Kind: $KIND_NAME${CHANNEL:+ (stable users will NOT be offered it)}"
+read -r -p "Type \"$KIND_NAME\" to confirm, or anything else to cancel: " go
+[ "$go" = "$KIND_NAME" ] || { echo "Cancelled."; exit 0; }
 
 # ---- 1. Zip ----
 step "1/5 Zipping"
@@ -201,6 +222,20 @@ cp "$NOTES" "$SCRATCH/BrowserLink-$TAG.md"
 # generate_appcast names the notes after the zip; ours is called notes.md.
 sed -i '' "s#BrowserLink-$TAG.md#notes.md#" "$SCRATCH/appcast.xml"
 
+# RC and beta entries get a channel tag, so stable users are never offered them.
+if [ -n "$CHANNEL" ]; then
+    python3 - "$SCRATCH/appcast.xml" "$VERSION" "$CHANNEL" <<'PYEOF'
+import sys
+path, version, channel = sys.argv[1:4]
+text = open(path, encoding="utf-8").read()
+marker = f"<sparkle:shortVersionString>{version}</sparkle:shortVersionString>"
+if marker not in text:
+    sys.exit("new version not found in appcast")
+text = text.replace(marker, marker + f"\n            <sparkle:channel>{channel}</sparkle:channel>", 1)
+open(path, "w", encoding="utf-8").write(text)
+PYEOF
+fi
+
 # Safety check: the new version is there once and no old version was lost.
 [ "$(grep -c "<sparkle:shortVersionString>$VERSION</sparkle:shortVersionString>" "$SCRATCH/appcast.xml")" = "1" ] \
     || { echo "❌ The new version is not in the generated appcast. appcast.xml was left alone."; exit 1; }
@@ -213,6 +248,9 @@ echo "   appcast.xml updated"
 
 # ---- 4. README ----
 step "4/5 Updating the README support table"
+if [ -n "$CHANNEL" ]; then
+    echo "   Skipped (pre-release)"
+else
 python3 - "$VERSION" <<'PYEOF'
 import re, sys
 version = sys.argv[1]
@@ -229,6 +267,7 @@ else:
     open("README.md", "w", encoding="utf-8").write(text)
     print(f"   Added {version} (latest)")
 PYEOF
+fi
 
 # ---- 5. Commit and publish ----
 step "5/5 Review"
@@ -236,15 +275,17 @@ git add "$FOLDER" appcast.xml README.md
 echo "Release commit will contain:"
 git diff --cached --name-only -- "$FOLDER" appcast.xml README.md | sed 's/^/  /'
 echo
-read -r -p "Commit, push and publish $TAG? [y/N] " answer
-[ "$answer" = "y" ] || { echo "Cancelled. Nothing was pushed (release files are staged; run 'git reset' to unstage)."; exit 0; }
+echo "This will publish $TAG as a $(echo "$KIND_NAME" | tr '[:lower:]' '[:upper:]') to your users."
+read -r -p "Type \"$KIND_NAME\" to commit, push and publish: " answer
+[ "$answer" = "$KIND_NAME" ] || { echo "Cancelled. Nothing was pushed (release files are staged; run 'git reset' to unstage)."; exit 0; }
 
 git commit -m "Release $VERSION" -- "$FOLDER" appcast.xml README.md
 # A draft first, so the zip is uploaded before the appcast points to it.
 gh release create "$TAG" "$ZIP" --draft --target main \
-    --title "BrowserLink $VERSION" --notes-file "$NOTES"
+    --title "BrowserLink $VERSION" --notes-file "$NOTES" \
+    ${CHANNEL:+--prerelease}
 git push origin main
-gh release edit "$TAG" --draft=false
+gh release edit "$TAG" --draft=false ${CHANNEL:+--latest=false}
 
 echo
 echo "🎉 BrowserLink $VERSION is live:"
