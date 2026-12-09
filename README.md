@@ -29,7 +29,8 @@ If a version is supported (bug or security), then open an issue (or security rep
 
 | Version | Technical and bugs support | Security support | Sparkle included |
 | ------- | ------------------ | ------------------- | ------------------- |
-| 1.7.0 (latest) | ✅ | ✅ | 🟣 |
+| 2.0.0 (latest) | ✅ | ✅ | 🟣 |
+| 1.7.0 | ✅ | ✅ | 🟣 |
 | 1.6.2 | ✅ | ✅ | :purple_circle:
 | 1.6.1 | ✅ | :white_check_mark: | :purple_circle:
 | 1.6.0 | ✅ | ✅ | 🟣 |
