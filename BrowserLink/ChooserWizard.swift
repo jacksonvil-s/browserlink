@@ -1,4 +1,5 @@
 import SwiftUI
+import AppKit
 
 /// Chooses how the link chooser looks and where it appears, with a small
 /// mock-up that follows the answers.
@@ -30,10 +31,12 @@ struct ChooserWizard: View {
             subtitle: "Question \(step + 1) of 3",
             lastStep: 2,
             step: $step,
+            width: 1080,
+            height: 680,
             onCancel: onFinish,
             onSave: save
         ) {
-            WizardSplit {
+            WizardSplit(questionWidth: 360) {
                 VStack(alignment: .leading, spacing: 12) {
                     switch step {
                     case 0: layoutQuestion
@@ -124,16 +127,28 @@ struct ChooserWizard: View {
 
     private let browserNames = ["Safari", "Chrome", "Firefox", "Arc"]
 
+    /// The preview is drawn at the chooser's real size and then shrunk by one
+    /// fixed amount, so Small → Very Large grow exactly as the real window does
+    /// (text and icons keep their size; the window gets bigger).
+    private let previewScale: CGFloat = 0.7
+
+    /// The real window's height: at least a share of the screen's height.
+    private var mockHeight: CGFloat {
+        let screenHeight = NSScreen.main?.visibleFrame.height ?? 900
+        return max(380, screenHeight * size.minHeightFraction)
+    }
+
     private var previewPane: some View {
         VStack(alignment: .leading, spacing: 12) {
             WizardPreviewHeader(title: "What the chooser looks like")
 
-            // The mock is drawn at a width that follows the chosen size.
             mockChooser
-                .frame(width: 400 * size.width / ChooserSize.veryLarge.width)
+                .frame(width: size.width, height: mockHeight, alignment: .top)
+                .scaleEffect(previewScale, anchor: .topLeading)
+                .frame(width: size.width * previewScale, height: mockHeight * previewScale, alignment: .topLeading)
                 .animation(.easeInOut(duration: 0.15), value: size)
 
-            Text("\(size.label) · \(Int(size.width)) pt wide")
+            Text("\(size.label) · \(Int(size.width)) pt wide, drawn to scale")
                 .font(.blFootnote)
                 .foregroundStyle(.secondary)
             Label(screen.label, systemImage: screen.icon)
@@ -147,65 +162,76 @@ struct ChooserWizard: View {
         }
     }
 
+    /// A stand-in for the real chooser, using its real sizes (see ChooserPanelView).
     private var mockChooser: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 8) {
-                RoundedRectangle(cornerRadius: 7, style: .continuous)
+            HStack(spacing: 12) {
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
                     .fill(settings.tintColor.opacity(0.16))
-                    .frame(width: 26, height: 26)
+                    .frame(width: 36, height: 36)
                     .overlay {
                         Image(systemName: showFavicons ? "chevron.left.forwardslash.chevron.right" : "globe")
-                            .font(.system(size: 11, weight: .medium))
+                            .font(.system(size: 16, weight: .medium))
                             .foregroundStyle(showFavicons ? Color.primary : settings.tintColor)
                     }
                 (Text("github.com").fontWeight(.semibold) + Text("/jacksonvil-s").foregroundStyle(.secondary))
-                    .font(.system(size: 11.5))
+                    .font(.system(size: 14))
                     .lineLimit(1)
                 Spacer(minLength: 0)
             }
-            .padding(10)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 14)
             Divider().opacity(0.3)
 
-            VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 8) {
-                    IconTile(symbol: "eye.fill", tint: settings.tintColor, size: 22)
-                    Text("Quick Preview").font(.system(size: 11.5, weight: .medium))
-                    Spacer()
-                }
+            VStack(alignment: .leading, spacing: 3) {
+                mockRow(symbol: "eye.fill", tint: settings.tintColor, name: "Quick Preview")
                 if layout == .grid {
-                    HStack(spacing: 6) {
+                    HStack(spacing: 8) {
                         ForEach(browserNames, id: \.self) { name in
-                            VStack(spacing: 3) {
+                            VStack(spacing: 8) {
                                 Image(systemName: "globe")
-                                    .font(.system(size: 14))
+                                    .font(.system(size: 28))
                                     .foregroundStyle(.indigo)
+                                    .frame(width: 42, height: 42)
                                 Text(name)
-                                    .font(.system(size: 9.5))
+                                    .font(.system(size: 12.5, weight: .medium))
                                     .lineLimit(1)
-                                    .minimumScaleFactor(0.7)
                             }
                             .frame(maxWidth: .infinity)
-                            .padding(.vertical, 7)
-                            .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.primary.opacity(0.06)))
+                            .padding(.vertical, 14)
+                            .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.primary.opacity(0.06)))
                         }
                     }
+                    .padding(.top, 6)
                 } else {
                     ForEach(browserNames, id: \.self) { name in
-                        HStack(spacing: 8) {
-                            Image(systemName: "globe")
-                                .font(.system(size: 12))
-                                .foregroundStyle(.indigo)
-                                .frame(width: 22, height: 22)
-                            Text(name).font(.system(size: 11.5, weight: .medium))
-                            Spacer()
-                        }
+                        mockRow(symbol: "globe", tint: .indigo, name: name)
                     }
                 }
             }
             .padding(10)
+
+            Spacer(minLength: 0)
+            Text("↩ open · esc close")
+                .font(.system(size: 10.5))
+                .foregroundStyle(.secondary)
+                .padding(.vertical, 10)
         }
-        .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(.background))
-        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Color.primary.opacity(0.12)))
+        .background(RoundedRectangle(cornerRadius: 22, style: .continuous).fill(.background))
+        .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous).strokeBorder(Color.primary.opacity(0.12)))
+    }
+
+    private func mockRow(symbol: String, tint: Color, name: String) -> some View {
+        HStack(spacing: 12) {
+            Image(systemName: symbol)
+                .font(.system(size: 17))
+                .foregroundStyle(tint)
+                .frame(width: 34, height: 34)
+            Text(name).font(.system(size: 14, weight: .medium))
+            Spacer()
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
     }
 
     // MARK: Save

@@ -14,6 +14,9 @@ struct WizardShell<Content: View>: View {
     @Binding var step: Int
     var nextTitle: String = "Next"
     var canSave: Bool = true
+    /// Most wizards use the default size; ones with a big preview ask for more.
+    var width: CGFloat = 860
+    var height: CGFloat = 600
     let onCancel: () -> Void
     let onSave: () -> Void
     @ViewBuilder var content: Content
@@ -32,7 +35,7 @@ struct WizardShell<Content: View>: View {
             Divider()
             footer
         }
-        .frame(width: 860, height: 600)
+        .frame(width: width, height: height)
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: step)
     }
 
@@ -85,6 +88,7 @@ struct WizardShell<Content: View>: View {
 
 /// The usual wizard layout: a question on the left, a live preview on the right.
 struct WizardSplit<Question: View, Preview: View>: View {
+    var questionWidth: CGFloat = 410
     @ViewBuilder var question: Question
     @ViewBuilder var preview: Preview
 
@@ -95,7 +99,7 @@ struct WizardSplit<Question: View, Preview: View>: View {
                     .padding(24)
                     .frame(maxWidth: .infinity, alignment: .topLeading)
             }
-            .frame(width: 410)
+            .frame(width: questionWidth)
             Divider()
             ScrollView {
                 preview
