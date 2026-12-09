@@ -150,14 +150,14 @@ private struct ToastView: View {
 // MARK: - Recent links and shared notifications
 
 extension Notification.Name {
-    /// Posted by Preferences so its buttons do what the menu-bar items do
-    /// (the menu is unreachable while the status icon is hidden).
+    /// Posted by Settings so its buttons do what the File menu and Dock menu
+    /// items do.
     static let openClipboardLinkRequested = Notification.Name("BrowserLink.openClipboardLinkRequested")
     /// `object` is the URL to show in the chooser.
     static let openRecentLinkRequested = Notification.Name("BrowserLink.openRecentLinkRequested")
 }
 
-/// The "Recent Links" list, shared by the menu bar and Preferences. Memory
+/// The "Recent Links" list, shared by the Dock menu and Settings. Memory
 /// only: nothing is saved, and quitting the app (or switching the setting
 /// off) clears it.
 final class RecentLinks: ObservableObject {

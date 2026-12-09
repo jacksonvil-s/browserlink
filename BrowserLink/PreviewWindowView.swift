@@ -13,16 +13,31 @@ import Combine
 /// private session, JavaScript off and zoom.
 ///
 /// Every command (back, reload, find, zoom, edit address…) is defined once in
-/// `PreviewActions`, so the dock, the keyboard shortcuts and — later — a real
-/// menu bar all use the same list. See PreviewCommands.swift.
+/// `PreviewActions`, so the dock, the keyboard shortcuts and the menu bar all
+/// use the same list. See PreviewCommands.swift.
+/// Quick Preview's look: blue, with an eye, so it is easy to tell from a real browser.
+enum PreviewStyle {
+    case quickPreview
+
+    var tint: Color { .blue }
+    var icon: String { "eye.fill" }
+    var label: String { "Quick Preview" }
+    var help: String {
+        "Quick Preview: a sealed window. Cookies, cache and history disappear when it closes."
+    }
+}
+
 struct PreviewWindowView: View {
     let url: URL
+    /// Owned by the app delegate, so the menu bar can see this window's state.
+    @ObservedObject var viewModel: PreviewViewModel
     let onOpenInRealBrowser: (InstalledBrowser) -> Void
     let onClose: () -> Void
     /// Reports the page title so the window can carry it (Mission Control, VoiceOver).
     let onTitleChange: (String) -> Void
+    var style: PreviewStyle = .quickPreview
 
-    @StateObject private var viewModel = PreviewViewModel()
+    @State private var hostWindow: NSWindow?
     @ObservedObject private var settings = AppSettings.shared
     @State private var didCopyAddress = false
     @FocusState private var findFieldFocused: Bool
@@ -89,6 +104,24 @@ struct PreviewWindowView: View {
         )
     }
 
+    /// Runs a command chosen from the menu bar.
+    private func run(_ command: PreviewMenuCommand) {
+        switch command {
+        case .back: actions.goBack()
+        case .forward: actions.goForward()
+        case .reload: actions.reloadOrStop()
+        case .openLocation: actions.editAddress()
+        case .find: actions.find()
+        case .findNext: actions.findNext()
+        case .findPrevious: actions.findPrevious()
+        case .zoomIn: actions.zoomIn()
+        case .zoomOut: actions.zoomOut()
+        case .actualSize: actions.actualSize()
+        case .toggleJavaScript: actions.setJavaScript(!viewModel.javaScriptEnabled)
+        case .copyAddress: actions.copyLink()
+        }
+    }
+
     // MARK: Body
 
     var body: some View {
@@ -107,7 +140,15 @@ struct PreviewWindowView: View {
         }
         .safeAreaInset(edge: .bottom, spacing: 0) { dock }
         .animation(.easeOut(duration: 0.18), value: viewModel.isFindBarVisible)
-        .focusedSceneValue(\.previewActions, actions)
+        .background(WindowReader(window: $hostWindow))
+        .onReceive(NotificationCenter.default.publisher(for: .previewMenuCommand)) { note in
+            // Only the window the menu command was meant for reacts.
+            guard let window = hostWindow,
+                  let target = note.object as? NSWindow, target === window,
+                  let raw = note.userInfo?["command"] as? String,
+                  let command = PreviewMenuCommand(rawValue: raw) else { return }
+            run(command)
+        }
         .alert("Download Failed", isPresented: downloadErrorBinding) {
             Button("OK", role: .cancel) {}
         } message: {
@@ -134,12 +175,18 @@ struct PreviewWindowView: View {
     /// The floating control bar along the bottom of the window.
     private var dock: some View {
         HStack(spacing: 6) {
-            Image(systemName: "flame.fill")
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(settings.tintColor)
-                .frame(width: 26, height: 30)
-                .help("Private: cookies, cache and history disappear when this window closes.")
-                .accessibilityLabel("Private window")
+            HStack(spacing: 5) {
+                Image(systemName: style.icon)
+                    .font(.system(size: 11, weight: .semibold))
+                Text(style.label)
+                    .font(.system(size: 11.5, weight: .semibold))
+            }
+            .foregroundStyle(style.tint)
+            .padding(.horizontal, 9)
+            .frame(height: 26)
+            .background(Capsule().fill(style.tint.opacity(0.16)))
+            .help(style.help)
+            .accessibilityLabel(style.label)
 
             DockButton(icon: "chevron.left", help: "Back (⌘[)", enabled: viewModel.canStepBack, action: actions.goBack)
                 .keyboardShortcut("[", modifiers: .command)
@@ -177,7 +224,7 @@ struct PreviewWindowView: View {
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
         .frame(maxWidth: 820)
-        .liquidGlass(cornerRadius: 24, tint: settings.tintColor)
+        .liquidGlass(cornerRadius: 24, tint: style.tint)
         .padding(.horizontal, 16)
         .padding(.top, 10)
         .padding(.bottom, 12)
@@ -338,7 +385,7 @@ struct PreviewWindowView: View {
                     Capsule().fill(Color.primary.opacity(isEditingAddress ? 0.10 : 0.06))
                     if viewModel.isLoading {
                         Capsule()
-                            .fill(settings.tintColor.opacity(0.22))
+                            .fill(style.tint.opacity(0.22))
                             .frame(width: geo.size.width * max(viewModel.progress, 0.06))
                             .animation(.easeOut(duration: 0.25), value: viewModel.progress)
                     }
@@ -347,7 +394,7 @@ struct PreviewWindowView: View {
         )
         .overlay(
             Capsule().strokeBorder(
-                isEditingAddress ? settings.tintColor.opacity(0.7) : Color.primary.opacity(0.06),
+                isEditingAddress ? style.tint.opacity(0.7) : Color.primary.opacity(0.06),
                 lineWidth: isEditingAddress ? 1.5 : 1
             )
         )
@@ -1219,6 +1266,7 @@ struct WebView: NSViewRepresentable {
             decisionHandler: @escaping (WKNavigationActionPolicy, WKWebpagePreferences) -> Void
         ) {
             preferences.allowsContentJavaScript = viewModel.javaScriptEnabled
+
             decisionHandler(.allow, preferences)
         }
 

@@ -5,14 +5,21 @@ import Combine
 import UserNotifications
 import os
 
-/// The real brain of the app. Because this is a background agent (LSUIElement = true,
-/// set in Info.plist), there's no Dock icon and no default window — everything is
-/// driven from here.
+/// The real brain of the app. BrowserLink is a regular Dock app: it has a Home
+/// window, a main menu bar and a Dock menu. It keeps running with no windows
+/// open, because it has to be around to catch links from other apps.
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenuItemValidation, SPUUpdaterDelegate, SPUStandardUserDriverDelegate, UNUserNotificationCenterDelegate {
     
-    /// The persistent menu bar item — our only always-visible presence.
-    private var statusItem: NSStatusItem?
-    
+    /// The main menu bar, kept so it can be put back if anything replaces it.
+    private var mainMenu: NSMenu?
+
+    /// The "Check for Updates…" item in the app menu, retitled when an update is waiting.
+    private var updateMenuItem: NSMenuItem?
+
+    /// When a link from another app was last handled. Used so a link that
+    /// launches or wakes the app doesn't also pop the Home window open.
+    private var lastLinkHandledAt: Date?
+
     /// The floating chooser panel. Recreated each time a link comes in,
     /// released once the user makes a choice (or dismisses it).
     private var chooserPanel: NSPanel?
@@ -20,6 +27,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     /// Every currently-open preview window, keyed by a UUID so multiple
     /// previews can be open at once without stomping on each other.
     private var previewWindows: [UUID: NSWindow] = [:]
+
+    /// Each preview window's state, so the menu bar can enable, disable and
+    /// check its Page items for whichever preview is in front.
+    private var previewModels: [UUID: PreviewViewModel] = [:]
+
+    /// The Home window: default-browser status, open a link, recent links and
+    /// updates. Built on first use; closing it releases it, and the next
+    /// `showHome()` builds a fresh one (its frame is remembered).
+    private var homeWindow: NSWindow?
+    private var homeCloseObserver: NSObjectProtocol?
     
     /// One "window will close" observer per preview window. Closing a preview
     /// by ANY route (toolbar button, red close button) must drop the window
@@ -43,8 +60,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     
     /// The first menu item, whose title/state tracks whether we're the default browser.
     private var defaultBrowserMenuItem: NSMenuItem?
-    
-    private var pauseRulesMenuItem: NSMenuItem?
     private var recentLinksMenuItem: NSMenuItem?
     private let toast = ToastPresenter()
     
@@ -57,14 +72,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     /// still false — then released for good once the user finishes it.
     private var onboardingWindow: NSWindow?
     
-    /// Holds the Combine subscriptions that keep the status bar menu in
-    /// sync with AppSettings — cancelled automatically on dealloc.
+    /// Holds the Combine subscriptions for requests other windows post (open
+    /// the clipboard link, reopen a recent link) — cancelled on dealloc.
     private var cancellables = Set<AnyCancellable>()
     
     /// True while Sparkle has found an update the user hasn't looked at yet.
     private var updateIsAvailable = false
     
     func applicationDidFinishLaunching(_ notification: Notification) {
+        // A regular app: Dock icon, main menu, Cmd-Tab. (Also set in the
+        // project: untick "Application is agent (UIElement)".)
+        if NSApp.activationPolicy() != .regular {
+            NSApp.setActivationPolicy(.regular)
+        }
+        buildMainMenu()
+
         // Must be set before launch finishes so a click on an update
         // notification that launched/woke the app is delivered.
         UNUserNotificationCenter.current().delegate = self
@@ -81,41 +103,62 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         
         observeSettings()
         
+        // Opened by hand (Dock, Finder, Spotlight)? Show Home. Started at login,
+        // or started because a link was clicked? Stay out of the way.
+        let userLaunched = (notification.userInfo?["NSApplicationLaunchIsDefaultLaunchKey"] as? Bool) ?? true
+        let showHome = userLaunched && !launchedAsLoginItem
+
         if AppSettings.shared.hasCompletedOnboarding {
-            completeLaunchSetup()
+            completeLaunchSetup(showHome: showHome)
         } else {
             presentOnboarding()
         }
     }
+
+    /// True when macOS started the app because "Launch at Login" is on.
+    private var launchedAsLoginItem: Bool {
+        let event = NSAppleEventManager.shared().currentAppleEvent
+        return event?.eventID == kAEOpenApplication
+            && event?.paramDescriptor(forKeyword: keyAEPropData)?.enumCodeValue == keyAELaunchedAsLogInItem
+    }
     
-    /// The normal launch path: status item + menu. Split out
-    /// from `applicationDidFinishLaunching` so onboarding's completion
-    /// handler can trigger it too, once the user finishes the first-run flow.
-    private func completeLaunchSetup() {
-        setupStatusItem()
-        rebuildMenu()
+    /// The normal launch path. Split out from `applicationDidFinishLaunching`
+    /// so onboarding's completion handler can trigger it too, once the user
+    /// finishes the first-run flow.
+    private func completeLaunchSetup(showHome: Bool) {
         // Scan for installed browsers a few seconds from now, once launch
         // work has settled, so the first chooser appears instantly.
         BrowserDetector.prewarm()
         resumePendingUpdateReminder()
+
+        if showHome {
+            // A short delay: if this launch was caused by a link, that link
+            // arrives right after launch finishes, and Home should stay closed.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                guard let self, self.lastLinkHandledAt == nil else { return }
+                self.showHome()
+            }
+        }
+    }
+
+    /// Keep running with no windows open: BrowserLink must be around to catch links.
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        false
+    }
+
+    func applicationDidBecomeActive(_ notification: Notification) {
+        // SwiftUI can swap the menu bar for its own; put ours back if so.
+        if let mainMenu, NSApp.mainMenu !== mainMenu {
+            NSApp.mainMenu = mainMenu
+        }
+        AppState.shared.refreshDefaultBrowser()
     }
     
-    /// Subscribes to the shared settings so that ANY change — whether it
-    /// came from the menu bar menu, the Preferences window, or anywhere
-    /// else — automatically rebuilds the menu. This is what replaces the old scattered manual
-    /// `rebuildMenu()` calls and fixes the menu/window sync bug: there is
-    /// now exactly one place that reacts to a change, no matter its source.
+    /// Subscribes to the requests other windows send us (open the clipboard
+    /// link, reopen a recent link).
     private func observeSettings() {
-        AppSettings.shared.$launchAtLoginEnabled
-            .dropFirst() // ignore the initial value published on subscribe
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in
-                self?.rebuildMenu()
-            }
-            .store(in: &cancellables)
-        
-        // Preferences has buttons for the menu-bar actions (the menu is
-        // unreachable while the status icon is hidden) and asks us via these.
+        // Preferences and the Home window ask for the clipboard / recent-link
+        // actions through these.
         NotificationCenter.default.publisher(for: .openClipboardLinkRequested)
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in self?.openClipboardLink() }
@@ -123,7 +166,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         NotificationCenter.default.publisher(for: .openRecentLinkRequested)
             .receive(on: DispatchQueue.main)
             .sink { [weak self] note in
-                if let url = note.object as? URL { self?.presentChooser(for: url) }
+                guard let url = note.object as? URL else { return }
+                self?.handleIncoming([url], skipRemembered: false)
             }
             .store(in: &cancellables)
     }
@@ -137,8 +181,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     /// instead of creating a duplicate.
     private func presentOnboarding() {
         if let existing = onboardingWindow {
-            NSApp.activate()
-            existing.makeKeyAndOrderFront(nil)
+            bringToFront(existing)
             return
         }
         
@@ -147,7 +190,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 self?.onboardingWindow?.close()
                 self?.onboardingWindow = nil
                 AppSettings.shared.hasCompletedOnboarding = true
-                self?.completeLaunchSetup()
+                self?.completeLaunchSetup(showHome: true)
             }, promptSetDefaultBrowser: { [weak self] in
                 self?.promptSetDefaultBrowser()
             },
@@ -191,6 +234,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         window.makeKeyAndOrderFront(nil)
     }
     
+    /// Brings an existing window forward: un-minimises it, activates the app
+    /// and makes the window key. Used wherever a window is re-shown.
+    private func bringToFront(_ window: NSWindow) {
+        if window.isMiniaturized { window.deminiaturize(nil) }
+        NSApp.activate()
+        window.makeKeyAndOrderFront(nil)
+    }
+
     /// Re-opens onboarding on demand without relaunching the app. Resets
     /// `hasCompletedOnboarding` first, so if the user closes the window via
     /// the close button mid-flow (rather than finishing it), it'll
@@ -202,132 +253,321 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         presentOnboarding()
     }
     
-    // MARK: - Menu Bar
-    
-    /// Creates the persistent status bar item ONCE. This should never be
-    /// called again after launch — recreating it is what caused the item to
-    /// intermittently vanish after toggling Launch at Login, since the old
-    /// NSStatusItem would get silently released while still mid-click.
-    private func setupStatusItem() {
-        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-        if let button = item.button {
-            // SF Symbol as the glyph — a simple "app window with link" style icon.
-            // Swap for a custom asset later if you want a bespoke mark.
-            button.image = NSImage(
-                systemSymbolName: "link.circle.fill",
-                accessibilityDescription: "BrowserLink"
-            )
-        }
-        statusItem = item
-    }
-    
-    /// Builds (or rebuilds) just the NSMenu and assigns it to the existing
-    /// status item. Safe to call repeatedly — e.g. whenever AppSettings
-    /// changes, to refresh the checkmark state — since it never touches the
-    /// status item itself.
-    private func rebuildMenu() {
-        let menu = NSMenu()
-        menu.delegate = self
-        let defaultItem = NSMenuItem(
-            title: "Set BrowserLink as Default Browser…",
-            action: #selector(promptSetDefaultBrowser),
-            keyEquivalent: ""
-        )
-        defaultBrowserMenuItem = defaultItem
-        menu.addItem(defaultItem)
-        
-        menu.addItem(NSMenuItem.separator())
-        
-        menu.addItem(NSMenuItem(
-            title: "Open Link from Clipboard",
-            action: #selector(openClipboardLink),
-            keyEquivalent: ""
-        ))
+    // MARK: - Main menu
 
+    /// A menu item whose action is one of this class's methods.
+    private func ownItem(
+        _ title: String,
+        _ action: Selector?,
+        key: String = "",
+        modifiers: NSEvent.ModifierFlags = [.command]
+    ) -> NSMenuItem {
+        let item = NSMenuItem(title: title, action: action, keyEquivalent: key)
+        if !key.isEmpty { item.keyEquivalentModifierMask = modifiers }
+        item.target = self
+        return item
+    }
+
+    /// A menu item sent along the responder chain (the front window or text
+    /// field handles it), or to an explicit target such as NSApp.
+    private func systemItem(
+        _ title: String,
+        _ action: Selector?,
+        key: String = "",
+        modifiers: NSEvent.ModifierFlags = [.command],
+        target: AnyObject? = nil
+    ) -> NSMenuItem {
+        let item = NSMenuItem(title: title, action: action, keyEquivalent: key)
+        if !key.isEmpty { item.keyEquivalentModifierMask = modifiers }
+        item.target = target
+        return item
+    }
+
+    /// An item for the frontmost preview window (Page and View menus).
+    private func previewItem(
+        _ title: String,
+        _ command: PreviewMenuCommand,
+        key: String = "",
+        modifiers: NSEvent.ModifierFlags = [.command]
+    ) -> NSMenuItem {
+        let item = ownItem(title, #selector(previewMenuCommand(_:)), key: key, modifiers: modifiers)
+        item.representedObject = command.rawValue
+        return item
+    }
+
+    private func menuBarItem(_ title: String, _ items: [NSMenuItem]) -> (NSMenuItem, NSMenu) {
+        let menu = NSMenu(title: title)
+        items.forEach { menu.addItem($0) }
+        let bar = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+        bar.submenu = menu
+        return (bar, menu)
+    }
+
+    /// Builds the menu bar: BrowserLink, File, Edit, Page, View, Window, Help.
+    /// Everything the old menu bar icon offered is here or in the Dock menu.
+    private func buildMainMenu() {
+        let main = NSMenu()
+
+        // ---- BrowserLink
+        let update = ownItem(updateMenuTitle, #selector(checkForUpdatesFromMenu))
+        updateMenuItem = update
+        let defaultItem = ownItem("Set BrowserLink as Default Browser…", #selector(promptSetDefaultBrowser))
+        defaultBrowserMenuItem = defaultItem
+
+        let services = NSMenu(title: "Services")
+        let servicesItem = NSMenuItem(title: "Services", action: nil, keyEquivalent: "")
+        servicesItem.submenu = services
+        NSApp.servicesMenu = services
+
+        let (appBar, appMenu) = menuBarItem("BrowserLink", [
+            systemItem("About BrowserLink", #selector(NSApplication.orderFrontStandardAboutPanel(_:)), target: NSApp),
+            .separator(),
+            update,
+            defaultItem,
+            .separator(),
+            ownItem("Settings…", #selector(openPreferences), key: ","),
+            .separator(),
+            servicesItem,
+            .separator(),
+            systemItem("Hide BrowserLink", #selector(NSApplication.hide(_:)), key: "h", target: NSApp),
+            systemItem("Hide Others", #selector(NSApplication.hideOtherApplications(_:)), key: "h", modifiers: [.command, .option], target: NSApp),
+            systemItem("Show All", #selector(NSApplication.unhideAllApplications(_:)), target: NSApp),
+            .separator(),
+            systemItem("Quit BrowserLink", #selector(NSApplication.terminate(_:)), key: "q", target: NSApp),
+        ])
+        appMenu.delegate = self
+        main.addItem(appBar)
+
+        // ---- File
         let recentItem = NSMenuItem(title: "Recent Links", action: nil, keyEquivalent: "")
         recentItem.submenu = NSMenu()
         recentLinksMenuItem = recentItem
-        menu.addItem(recentItem)
-        
-        menu.addItem(NSMenuItem.separator())
-        
-        let loginItem = NSMenuItem(
-            title: "Launch at Login",
-            action: #selector(toggleLaunchAtLogin),
-            keyEquivalent: ""
-        )
-        loginItem.state = AppSettings.shared.launchAtLoginEnabled ? .on : .off
-        menu.addItem(loginItem)
-        
-        let pauseItem = NSMenuItem(
-            title: "Pause Remembered Sites",
-            action: #selector(toggleSiteRulesPaused),
-            keyEquivalent: ""
-        )
-        pauseRulesMenuItem = pauseItem
-        menu.addItem(pauseItem)
-        
-        menu.addItem(NSMenuItem.separator())
-        
-        let updateItem = NSMenuItem(
-            title: updateReadyToInstall
-                ? "Update Ready: Restart to Install…"
-                : (updateIsAvailable ? "Update Available: Install…" : "Check for Updates…"),
-            action: #selector(checkForUpdatesFromMenu),
-            keyEquivalent: ""
-        )
-        menu.addItem(updateItem)
-        
-        menu.addItem(NSMenuItem.separator())
-        
-        menu.addItem(
-            NSMenuItem(
-                title: "Preferences…",
-                action: #selector(openPreferences),
-                keyEquivalent: ","
-            )
-        )
-        
-        menu.addItem(NSMenuItem.separator())
-        menu.addItem(
-            NSMenuItem(
-                title: "Quit BrowserLink",
-                action: #selector(NSApplication.terminate(_:)),
-                keyEquivalent: "q"
-            )
-        )
-        
-        // Only wire our own AppDelegate methods to `self`. The Quit item uses
-        // NSApplication's own terminate(_:), so it must keep targeting nil
-        // (which lets AppKit route it to the app itself / first responder
-        // chain) rather than being forced onto AppDelegate, where that
-        // selector doesn't exist and would silently no-op. The "Check for
-        // Updates…" item already has its target set explicitly to
-        // updaterController, so it's skipped here too.
-        for menuItem in menu.items {
-            if menuItem.action == #selector(NSApplication.terminate(_:)) {
-                menuItem.target = nil
-            } else if menuItem.target == nil {
-                menuItem.target = self
-            }
-        }
+
+        let (fileBar, fileMenu) = menuBarItem("File", [
+            ownItem("Open Link…", #selector(openLinkPrompt), key: "o"),
+            ownItem("Open Link from Clipboard", #selector(openClipboardLink), key: "v", modifiers: [.command, .shift]),
+            recentItem,
+            .separator(),
+            ownItem("Show Home", #selector(showHomeWindow), key: "0", modifiers: [.command, .option]),
+            .separator(),
+            systemItem("Close Window", #selector(NSWindow.performClose(_:)), key: "w"),
+        ])
+        fileMenu.delegate = self
+        main.addItem(fileBar)
+
+        // ---- Edit (so text fields get the usual commands)
+        let (editBar, _) = menuBarItem("Edit", [
+            systemItem("Undo", Selector(("undo:")), key: "z"),
+            systemItem("Redo", Selector(("redo:")), key: "z", modifiers: [.command, .shift]),
+            .separator(),
+            systemItem("Cut", #selector(NSText.cut(_:)), key: "x"),
+            systemItem("Copy", #selector(NSText.copy(_:)), key: "c"),
+            systemItem("Paste", #selector(NSText.paste(_:)), key: "v"),
+            systemItem("Select All", #selector(NSText.selectAll(_:)), key: "a"),
+        ])
+        main.addItem(editBar)
+
+        // ---- Page (the frontmost Quick Preview window)
+        let (pageBar, _) = menuBarItem("Page", [
+            previewItem("Back", .back, key: "["),
+            previewItem("Forward", .forward, key: "]"),
+            previewItem("Reload", .reload, key: "r"),
+            .separator(),
+            previewItem("Open Location…", .openLocation, key: "l"),
+            previewItem("Copy Page Address", .copyAddress, key: "c", modifiers: [.command, .shift]),
+            .separator(),
+            previewItem("Find in Page…", .find, key: "f"),
+            previewItem("Find Next", .findNext, key: "g"),
+            previewItem("Find Previous", .findPrevious, key: "g", modifiers: [.command, .shift]),
+            .separator(),
+            previewItem("JavaScript", .toggleJavaScript),
+        ])
+        main.addItem(pageBar)
+
+        // ---- View
+        let (viewBar, _) = menuBarItem("View", [
+            previewItem("Zoom In", .zoomIn, key: "+"),
+            previewItem("Zoom Out", .zoomOut, key: "-"),
+            previewItem("Actual Size", .actualSize, key: "0"),
+            .separator(),
+            systemItem("Enter Full Screen", #selector(NSWindow.toggleFullScreen(_:)), key: "f", modifiers: [.command, .control]),
+        ])
+        main.addItem(viewBar)
+
+        // ---- Window
+        let (windowBar, windowMenu) = menuBarItem("Window", [
+            systemItem("Minimize", #selector(NSWindow.performMiniaturize(_:)), key: "m"),
+            systemItem("Zoom", #selector(NSWindow.performZoom(_:))),
+            .separator(),
+            systemItem("Bring All to Front", #selector(NSApplication.arrangeInFront(_:)), target: NSApp),
+        ])
+        NSApp.windowsMenu = windowMenu
+        main.addItem(windowBar)
+
+        // ---- Help
+        let (helpBar, helpMenu) = menuBarItem("Help", [
+            ownItem("Welcome Tour…", #selector(showWelcomeTour)),
+            ownItem("BrowserLink on GitHub", #selector(openProjectPage)),
+        ])
+        NSApp.helpMenu = helpMenu
+        main.addItem(helpBar)
+
+        mainMenu = main
+        NSApp.mainMenu = main
         refreshDefaultBrowserMenuItem()
-        statusItem?.menu = menu
     }
-    
+
+    @objc private func showWelcomeTour() {
+        restartOnboarding()
+    }
+
+    @objc private func openProjectPage() {
+        if let url = URL(string: "https://github.com/jacksonvil-s/browserlink") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    // MARK: Preview commands from the menu bar
+
+    /// The preview window that is in front right now, if any.
+    private var keyPreviewID: UUID? {
+        guard let key = NSApp.keyWindow else { return nil }
+        return previewWindows.first(where: { $0.value === key })?.key
+    }
+
+    /// State of the preview window the Page/View menus act on.
+    private var frontPageModel: PreviewViewModel? {
+        guard let id = keyPreviewID else { return nil }
+        return previewModels[id]
+    }
+
+    @objc private func previewMenuCommand(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String else { return }
+
+        guard let window = NSApp.keyWindow, frontPageModel != nil else { return }
+        NotificationCenter.default.post(
+            name: .previewMenuCommand,
+            object: window,
+            userInfo: ["command": raw]
+        )
+    }
+
+    // MARK: Update menu title
+
+    /// Shared by the app menu and the Dock menu.
+    private var updateMenuTitle: String {
+        if updateReadyToInstall { return "Update Ready: Restart to Install…" }
+        return updateIsAvailable ? "Update Available: Install…" : "Check for Updates…"
+    }
+
+    // MARK: Dock menu
+
+    /// Right-click (or hold) the Dock icon: the quick actions the old menu
+    /// bar icon had.
+    func applicationDockMenu(_ sender: NSApplication) -> NSMenu? {
+        let settings = AppSettings.shared
+        let menu = NSMenu()
+
+        menu.addItem(ownItem("Open Link…", #selector(openLinkPrompt)))
+        menu.addItem(ownItem("Open Link from Clipboard", #selector(openClipboardLink)))
+
+        if settings.keepRecentLinks {
+            let recent = NSMenuItem(title: "Recent Links", action: nil, keyEquivalent: "")
+            let submenu = NSMenu()
+            fillRecentLinksMenu(submenu)
+            recent.submenu = submenu
+            menu.addItem(recent)
+        }
+
+        menu.addItem(.separator())
+
+        let login = ownItem("Launch at Login", #selector(toggleLaunchAtLogin))
+        login.state = settings.launchAtLoginEnabled ? .on : .off
+        menu.addItem(login)
+
+        menu.addItem(.separator())
+
+        menu.addItem(ownItem(updateMenuTitle, #selector(checkForUpdatesFromMenu)))
+        if !DefaultBrowserHelper.isDefault {
+            menu.addItem(ownItem("Set BrowserLink as Default Browser…", #selector(promptSetDefaultBrowser)))
+        }
+        menu.addItem(ownItem("Settings…", #selector(openPreferences)))
+        return menu
+    }
+
     // MARK: NSMenuDelegate
-    
-    /// Called just before the menu opens, so the default-browser line is
-    /// always current even though the menu itself is only rebuilt on changes.
+
+    /// Called just before the app or File menu opens, so the default-browser
+    /// line and the recent links are always current.
     func menuNeedsUpdate(_ menu: NSMenu) {
         refreshDefaultBrowserMenuItem()
         refreshRecentLinksMenu()
-        let settings = AppSettings.shared
-        pauseRulesMenuItem?.state = settings.pauseSiteRules ? .on : .off
-        // Nothing to pause if the feature is off or no site has been saved.
-        pauseRulesMenuItem?.isHidden = !settings.rememberPerSiteChoices || settings.siteRules.isEmpty
     }
-    
+
+    // MARK: - Home window
+
+    @objc private func showHomeWindow() {
+        showHome()
+    }
+
+    /// File → Open Link…: shows Home with the cursor in its link field.
+    @objc private func openLinkPrompt() {
+        showHome()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+            NotificationCenter.default.post(name: .focusHomeLinkField, object: nil)
+        }
+    }
+
+    /// Brings Home to the front, creating it the first time.
+    private func showHome() {
+        if let existing = homeWindow {
+            bringToFront(existing)
+            return
+        }
+
+        let view = HomeView(
+            onOpenLink: { [weak self] url, destination in
+                self?.openFromHome(url, destination)
+            },
+            onSetDefault: { [weak self] in self?.promptSetDefaultBrowser() },
+            onCheckForUpdates: { [weak self] in self?.checkForUpdatesFromMenu() },
+            onOpenPreferences: { [weak self] in self?.openPreferences() }
+        )
+        let hosting = NSHostingController(rootView: view)
+        hosting.sizingOptions = []
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 560, height: 620),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        window.contentViewController = hosting
+        hosting.view.frame = NSRect(x: 0, y: 0, width: 560, height: 620)
+        window.setContentSize(NSSize(width: 560, height: 620))
+        window.title = "BrowserLink"
+        window.minSize = NSSize(width: 460, height: 420)
+        window.isReleasedWhenClosed = false
+        window.isRestorable = false
+        if !window.setFrameUsingName("BrowserLinkHome") { window.center() }
+        window.setFrameAutosaveName("BrowserLinkHome")
+
+        homeWindow = window
+        homeCloseObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.willCloseNotification, object: window, queue: .main
+        ) { [weak self] _ in
+            guard let self else { return }
+            self.homeWindow = nil
+            if let token = self.homeCloseObserver {
+                NotificationCenter.default.removeObserver(token)
+                self.homeCloseObserver = nil
+            }
+        }
+
+        NSApp.activate()
+        window.makeKeyAndOrderFront(nil)
+    }
+
     // MARK: Clipboard and recent links
 
     /// Reads the clipboard only when the user clicks the menu item.
@@ -349,14 +589,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         application(NSApp, open: [url])   // same path as a real incoming link
     }
 
-    /// Rebuilt every time the menu opens, so it's always current.
+    /// Rebuilt every time the File menu opens, so it's always current.
     private func refreshRecentLinksMenu() {
         guard let item = recentLinksMenuItem, let submenu = item.submenu else { return }
 
         let enabled = AppSettings.shared.keepRecentLinks
         item.isHidden = !enabled
         guard enabled else { return }
+        fillRecentLinksMenu(submenu)
+    }
 
+    /// Fills a submenu (File or Dock menu) with the recent links.
+    private func fillRecentLinksMenu(_ submenu: NSMenu) {
         let links = RecentLinks.shared.urls
         submenu.removeAllItems()
         if links.isEmpty {
@@ -384,10 +628,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         RecentLinks.shared.clear()
     }
 
-    @objc private func toggleSiteRulesPaused() {
-        AppSettings.shared.pauseSiteRules.toggle()
-    }
-    
     private func refreshDefaultBrowserMenuItem() {
         guard let item = defaultBrowserMenuItem else { return }
         if DefaultBrowserHelper.isDefault {
@@ -402,9 +642,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     }
     
     @objc private func toggleLaunchAtLogin() {
-        // Just flip the shared setting — the observeSettings() subscription
-        // picks this up and calls rebuildMenu() automatically, and if the
-        // Preferences window is open its toggle updates too, instantly.
+        // Just flip the shared setting. Every place that shows it (Preferences,
+        // the Home window) reads it from AppSettings, so they all update.
         AppSettings.shared.launchAtLoginEnabled.toggle()
     }
     
@@ -422,8 +661,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         // If the window already exists, just bring it forward — cheap, safe
         // to call as often as needed.
         if let existing = preferencesWindow {
-            NSApp.activate()
-            existing.makeKeyAndOrderFront(nil)
+            bringToFront(existing)
             return
         }
         
@@ -465,7 +703,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         window.minSize = NSSize(width: 860, height: 620)
         window.toolbarStyle = .unified
         
-        window.title = "BrowserLink Preferences"
+        window.title = "BrowserLink Settings"
         window.isReleasedWhenClosed = false
         window.center()
         preferencesWindow = window
@@ -488,8 +726,51 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     private var currentChooserURL: URL?
     
     func application(_ application: NSApplication, open urls: [URL]) {
-        // Holding ⌥ as the link arrives means "show me the chooser this time".
-        let optionHeld = NSEvent.modifierFlags.contains(.option)
+        handleIncoming(urls, skipRemembered: false)
+    }
+
+    static func safetyResult(for url: URL) -> URLSafetyResult {
+        LinkSupport.isLocalHTMLFile(url) ? URLSafetyResult.safe : URLSafetyChecker.check(url)
+    }
+
+    /// A link typed or dropped on Home, sent where the person pressed.
+    private func openFromHome(_ url: URL, _ destination: HomeLinkDestination) {
+        switch destination {
+        case .automatic:
+            handleIncoming([url], skipRemembered: false)
+        case .quickPreview:
+            let result = Self.safetyResult(for: url)
+            let level = RiskLevel.level(for: result)
+            // Links that must be confirmed (or can't be previewed) get the chooser instead.
+            guard !result.requiresConfirmation,
+                  LinkSupport.previewUnavailableReason(for: url) == nil else {
+                handleIncoming([url], skipRemembered: true)
+                return
+            }
+            lastLinkHandledAt = Date()
+            let cleaned = LinkCleaner.clean(
+                url,
+                stripTracking: AppSettings.shared.stripTrackingParameters,
+                unwrapRedirects: AppSettings.shared.unwrapRedirectLinks
+            )
+            RecentLinks.shared.record(cleaned.url)
+            open(cleaned.url, in: .preview, level: level)
+        }
+    }
+
+    /// Opens a link in Quick Preview (applying the level's "start with
+    /// JavaScript off" setting) or shows the chooser.
+    private func open(_ url: URL, in option: LinkOption, level: RiskLevel) {
+        switch option {
+        case .preview:
+            openPreviewWindow(for: url, javaScriptOff: AppSettings.shared.policy(for: level).javaScriptOff)
+        case .browsers:
+            presentChooser(for: url)
+        }
+    }
+
+    private func handleIncoming(_ urls: [URL], skipRemembered: Bool) {
+        lastLinkHandledAt = Date()
 
         for original in urls {
             let cleaned = LinkCleaner.clean(
@@ -498,31 +779,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 unwrapRedirects: AppSettings.shared.unwrapRedirectLinks
             )
             RecentLinks.shared.record(cleaned.url)
-            if !optionHeld, openWithRememberedBrowser(cleaned.url) { continue }
+
+            // The rule: show the chooser, unless you have remembered this
+            // site. A warning always overrides a remembered site.
+            let result = Self.safetyResult(for: cleaned.url)
+            let level = RiskLevel.level(for: result)
+            let hasWarning = level.isWarned
+
+            if !skipRemembered, !hasWarning,
+               openWithRememberedBrowser(cleaned.url, level: level) {
+                continue
+            }
             if cleaned.note != nil {
                 cleanedLinks[cleaned.url] = cleaned
             }
             linkQueue.add(cleaned.url, currentlyShowing: currentChooserURL)
         }
-        
+
         // Only start right away if no chooser is already on screen.
         if chooserPanel == nil {
             showNextQueuedURL()
         }
     }
-    
+
     /// If a saved rule covers this link, opens it straight away and shows a
     /// toast. Returns false (so the chooser appears) whenever a rule shouldn't apply.
-    private func openWithRememberedBrowser(_ url: URL) -> Bool {
+    private func openWithRememberedBrowser(_ url: URL, level: RiskLevel) -> Bool {
         let settings = AppSettings.shared
         guard settings.rememberPerSiteChoices,
-              !settings.pauseSiteRules,
-              settings.appMode != .preview,
               let site = SiteKey.key(for: url),
               let browserID = settings.siteRules[site] else { return false }
-
-        // Anything suspicious always gets the chooser and its warnings.
-        guard URLSafetyChecker.check(url).reasons.isEmpty else { return false }
 
         // An app spamming links to a remembered site would otherwise open
         // unlimited tabs (the queue's spam protection only covers the
@@ -531,10 +817,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         
         // "Always use Quick Preview" rule.
         if browserID == SiteKey.previewRule {
-            guard settings.appMode != .chooser else { return false }   // preview is switched off
             // This link can't be previewed (e.g. plain http), so ask instead.
             guard LinkSupport.previewUnavailableReason(for: url) == nil else { return false }
-            openPreviewWindow(for: url)
+            open(url, in: .preview, level: level)
             toast.show(
                 message: "Opened \(site) in Quick Preview",
                 icon: NSImage(systemSymbolName: "eye.fill", accessibilityDescription: nil),
@@ -609,13 +894,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     
     
     
-    /// Called when the user launches the app again while it's already
-    /// running (Spotlight, Launchpad, Finder). This is the way back into
-    /// Preferences if the menu bar icon is hidden: macOS lets people hide it
-    /// from System Settings → Menu Bar, and BrowserLink has no icon-hiding
-    /// option of its own. Just search for "BrowserLink" in Spotlight.
+    /// Called when the Dock icon is clicked (or the app is opened again from
+    /// Spotlight or Finder) and no window is showing: bring Home back. Not when
+    /// a link was just handled, since that can wake the app in the same way.
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        openPreferences()
+        if !flag {
+            let linkJustArrived = lastLinkHandledAt.map { Date().timeIntervalSince($0) < 2 } ?? false
+            if !linkJustArrived {
+                if AppSettings.shared.hasCompletedOnboarding {
+                    showHome()
+                } else {
+                    presentOnboarding()
+                }
+            }
+        }
         return true
     }
     
@@ -642,7 +934,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         
         // If LinkCleaner changed this link, tell the user and let them undo it.
         // A local .html file is harmless; skip the "dangerous file: link" warning.
-        let safetyResult = LinkSupport.isLocalHTMLFile(url) ? URLSafetyResult.safe : URLSafetyChecker.check(url)
+        let safetyResult = Self.safetyResult(for: url)
         let cleaning = cleanedLinks.removeValue(forKey: url)
         var useOriginal: (() -> Void)? = nil
         if let cleaning {
@@ -667,7 +959,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             browsers: installedBrowsers,
             onPreview: { [weak self] in
                 self?.closeChooser()
-                self?.openPreviewWindow(for: url)
+                self?.open(url, in: .preview, level: RiskLevel.level(for: safetyResult))
             },
             onOpenIn: { [weak self] browser in
                 self?.closeChooser()
@@ -741,6 +1033,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         panel.isOpaque = false
         panel.hasShadow = true
         panel.isReleasedWhenClosed = false
+        panel.isExcludedFromWindowsMenu = true   // a transient panel, not a document window
         panel.level = .floating
         // .fullScreenAuxiliary is what lets the chooser appear on top of a
         // full-screen app instead of on some other Space; .canJoinAllSpaces
@@ -890,7 +1183,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
 
     // MARK: - Preview Window
 
-    private func openPreviewWindow(for url: URL) {
+    private func openPreviewWindow(for url: URL, javaScriptOff: Bool = false) {
         // Defence in depth: the chooser already hides Quick Preview for links
         // it can't open.
         guard LinkSupport.previewUnavailableReason(for: url) == nil else {
@@ -899,8 +1192,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         }
         let id = UUID()
 
+        // Owned here (not by the view) so the menu bar can read its state.
+        let model = PreviewViewModel()
+        if javaScriptOff { model.javaScriptEnabled = false }
+        previewModels[id] = model
+
         let contentView = PreviewWindowView(
             url: url,
+            viewModel: model,
             onOpenInRealBrowser: { [weak self] browser in
                 BrowserDetector.open(url: url, in: browser)
                 self?.closePreviewWindow(id: id)
@@ -909,7 +1208,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 self?.closePreviewWindow(id: id)
             },
             onTitleChange: { [weak self] title in
-                self?.previewWindows[id]?.title = title.isEmpty ? (url.host ?? "Preview") : title
+                self?.previewWindows[id]?.title = "Quick Preview — " + (title.isEmpty ? (url.host ?? "Preview") : title)
             }
         )
 
@@ -932,16 +1231,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         // controls live in the dock along the bottom of the page.
         window.titleVisibility = .visible
         window.minSize = NSSize(width: 640, height: 480)
-        // Groundwork for becoming a regular app: preview windows are private,
-        // so they must never be saved and reopened by macOS, and they behave
-        // like normal windows (full screen allowed, one window per page).
+        // Preview windows are private, so they must never be saved and
+        // reopened by macOS. They behave like normal windows (full screen
+        // allowed, one window per page).
         window.isRestorable = false
         window.tabbingMode = .disallowed
         window.collectionBehavior.insert(.fullScreenPrimary)
-        // Centre on the screen chosen in "Show chooser on", not always the main one.
+        // Centre on the screen chosen in "Show chooser on", not always the main
+        // one, and step each extra preview down and right so they don't hide each other.
+        let cascade = CGFloat(previewWindows.count % 8) * 26
         window.setFrameOrigin(NSPoint(
-            x: screenFrame.midX - windowWidth / 2,
-            y: screenFrame.midY - windowHeight / 2
+            x: screenFrame.midX - windowWidth / 2 + cascade,
+            y: screenFrame.midY - windowHeight / 2 - cascade
         ))
         window.isReleasedWhenClosed = false
 
@@ -965,6 +1266,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     /// Releases everything we hold for a preview window. Safe to call twice.
     private func forgetPreviewWindow(id: UUID) {
         previewWindows.removeValue(forKey: id)
+        previewModels.removeValue(forKey: id)
         if let token = previewCloseObservers.removeValue(forKey: id) {
             NotificationCenter.default.removeObserver(token)
         }
@@ -991,11 +1293,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     
     // MARK: - Updates: gentle reminders
     //
-    // BrowserLink has no Dock icon, so Sparkle's pop-up for a SCHEDULED check
-    // would appear out of nowhere. Instead, when a scheduled check finds an
-    // update we (1) put a ↓ next to the menu bar icon and (2) post a system
-    // notification, because a menu bar manager can hide the icon without
-    // macOS knowing. Clicking either brings up Sparkle's normal update window.
+    // Sparkle's pop-up for a SCHEDULED check would appear out of nowhere while
+    // someone is working in another app. Instead, when a scheduled check finds
+    // an update we (1) badge the Dock icon and show a card on the Home window,
+    // and (2) post a system notification. Clicking any of them brings up
+    // Sparkle's normal update window.
 
     private static let pendingUpdateKey = "pendingUpdateBuild"
     private static let notifiedUpdateKey = "lastNotifiedUpdateBuild"
@@ -1018,22 +1320,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     private var userIsInOurWindows: Bool {
         guard let key = NSApp.keyWindow else { return false }
         return key === preferencesWindow || key === onboardingWindow
+            || key === homeWindow
     }
 
     /// Sparkle asks: "should I pop up the update alert myself?"
-    /// Only if the user is already in a BrowserLink window, or the menu bar
-    /// icon is hidden by macOS (otherwise they'd never find out).
+    /// Only if the user is already looking at one of BrowserLink's windows;
+    /// otherwise it would appear out of nowhere.
     ///
-    /// Sparkle's own `immediateFocus` is NOT enough: for a menu bar app it is
-    /// true whenever the app is active, which includes the moment after
-    /// clicking its menu, and then no arrow would ever appear.
+    /// Sparkle's own `immediateFocus` is NOT enough on its own: it is true
+    /// whenever the app is active, even with no BrowserLink window in front.
     func standardUserDriverShouldHandleShowingScheduledUpdate(
         _ update: SUAppcastItem,
         andInImmediateFocus immediateFocus: Bool
     ) -> Bool {
-        let handle = !forceGentleReminder
-            && ((immediateFocus && userIsInOurWindows) || statusItem?.isVisible == false)
-        updateLog.info("Scheduled check found \(update.displayVersionString, privacy: .public); sparkleImmediateFocus=\(immediateFocus, privacy: .public) inOurWindow=\(self.userIsInOurWindows, privacy: .public) iconVisible=\(self.statusItem?.isVisible ?? false, privacy: .public) -> Sparkle shows its own window: \(handle, privacy: .public)")
+        let handle = !forceGentleReminder && immediateFocus && userIsInOurWindows
+        updateLog.info("Scheduled check found \(update.displayVersionString, privacy: .public); sparkleImmediateFocus=\(immediateFocus, privacy: .public) inOurWindow=\(self.userIsInOurWindows, privacy: .public) -> Sparkle shows its own window: \(handle, privacy: .public)")
         return handle
     }
 
@@ -1078,26 +1379,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         if updateIsAvailable { setUpdateAvailable(false) }
     }
 
+    /// Shows or clears the update reminder everywhere: a "1" badge on the Dock
+    /// icon, the card on the Home window, and the menu titles. It stays until
+    /// the update is installed, skipped, or no longer offered.
     private func setUpdateAvailable(_ available: Bool) {
         updateIsAvailable = available
 
-        if let button = statusItem?.button {
-            // Always keep the normal logo...
-            button.image = NSImage(
-                systemSymbolName: "link.circle.fill",
-                accessibilityDescription: available ? "BrowserLink: update available" : "BrowserLink"
-            )
-            // ...and put a small arrow to its right while an update waits.
-            button.imagePosition = .imageLeading
-            button.title = available ? "↓" : ""
-            button.font = .systemFont(ofSize: 13, weight: .bold)
-            button.toolTip = available ? "BrowserLink: an update is available" : nil
-        }
+        NSApp.dockTile.badgeLabel = available ? "1" : nil
 
-        // The icon is square normally, but needs more room for logo + arrow.
-        statusItem?.length = available ? NSStatusItem.variableLength : NSStatusItem.squareLength
+        let state = AppState.shared
+        state.updateReadyToInstall = available && updateReadyToInstall
+        state.updateAvailable = available
 
-        rebuildMenu()
+        updateMenuItem?.title = updateMenuTitle
     }
 
     // MARK: Notification
@@ -1116,7 +1410,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         let log = updateLog
         center.requestAuthorization(options: [.alert]) { granted, error in
             guard granted else {
-                log.info("Notification permission not granted; relying on the menu bar arrow")
+                log.info("Notification permission not granted; relying on the Dock badge")
                 return
             }
             let content = UNMutableNotificationContent()
@@ -1211,6 +1505,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
         if menuItem.action == #selector(checkForUpdatesFromMenu) {
             return updaterController.updater.canCheckForUpdates
+        }
+
+        // Page and View items act on the preview window that is in front.
+        if menuItem.action == #selector(previewMenuCommand(_:)) {
+            guard let raw = menuItem.representedObject as? String,
+                  let command = PreviewMenuCommand(rawValue: raw) else { return false }
+            guard let model = frontPageModel else { return false }
+            switch command {
+            case .back: return model.canStepBack
+            case .forward: return model.canGoForward
+            case .toggleJavaScript:
+                menuItem.state = model.javaScriptEnabled ? .on : .off
+                return true
+            default: return true
+            }
         }
         return true
     }

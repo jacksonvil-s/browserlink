@@ -2,8 +2,8 @@ import Foundation
 import SwiftUI
 import Combine
 
-/// Single source of truth for app preferences. Both the menu bar menu
-/// (AppDelegate) and the Preferences window (PreferencesView) read and
+/// Single source of truth for app preferences. The app delegate, the Home
+/// window and the Preferences window read and
 /// write through this one shared, observable instance, so they can never
 /// drift out of sync with each other.
 ///
@@ -104,10 +104,8 @@ final class AppSettings: ObservableObject {
         didSet { persist(newValue: delaySevereConfirm, oldValue: oldValue, key: Keys.delaySevereConfirm) }
     }
     
-    /// App mode (Preview window, browser chooser, both)
-    @Published var appMode: AppMode {
-        didSet { persist(newValue: appMode.rawValue, oldValue: oldValue.rawValue, key: Keys.appMode) }
-    }
+    /// What applies to a link of this risk level (see LinkPolicy.swift).
+    func policy(for level: RiskLevel) -> LevelPolicy { .for(level) }
 
     /// How the browsers are laid out in the chooser (list or grid).
     @Published var chooserLayout: ChooserLayout {
@@ -205,9 +203,25 @@ final class AppSettings: ObservableObject {
         )
     }
 
-    // MARK: - Future (persisted now, not yet read by any behavior)
-    
-    /// Keep a short "Recent Links" list in the menu bar. Held in memory only.
+    // MARK: - Setup wizards
+
+    /// Raw values of the setup wizards (see `WizardKind`) that were finished
+    /// and saved. Onboarding and Settings show these as "Done".
+    @Published var completedWizards: [String] {
+        didSet { persist(newValue: completedWizards, oldValue: oldValue, key: Keys.completedWizards) }
+    }
+
+    func isWizardCompleted(_ kind: WizardKind) -> Bool {
+        completedWizards.contains(kind.rawValue)
+    }
+
+    func markWizardCompleted(_ kind: WizardKind) {
+        if !isWizardCompleted(kind) { completedWizards.append(kind.rawValue) }
+    }
+
+    // MARK: - Links and sites (live)
+
+    /// Keep a short "Recent Links" list (Home window, File menu, Dock menu). Held in memory only.
     @Published var keepRecentLinks: Bool {
         didSet { persist(newValue: keepRecentLinks, oldValue: oldValue, key: Keys.keepRecentLinks) }
     }
@@ -217,15 +231,14 @@ final class AppSettings: ObservableObject {
         didSet { persist(newValue: siteRules, oldValue: oldValue, key: Keys.siteRules) }
     }
 
-    /// Temporarily ignore every site rule. Deliberately NOT saved, so it
-    /// resets when the app restarts and can't be left on by accident.
-    @Published var pauseSiteRules = false
     
-    /// Future: remember a chosen browser per-domain and skip the chooser
-    /// next time a link from that domain is opened.
+    /// Remember a chosen browser per site and skip the chooser next time a
+    /// link from that site is opened.
     @Published var rememberPerSiteChoices: Bool {
         didSet { persist(newValue: rememberPerSiteChoices, oldValue: oldValue, key: Keys.rememberPerSiteChoices) }
     }
+
+    // MARK: - Future (persisted now, not yet read by any behavior)
 
     /// Future: opt-in to Sparkle's anonymous system-profile data. Currently
     /// UI-only — actually sending this also requires an SUEnableSystemProfiling
@@ -253,7 +266,15 @@ final class AppSettings: ObservableObject {
         static let flagDownloadLinks = "flagDownloadLinks"
         static let flagURLShorteners = "flagURLShorteners"
         static let delaySevereConfirm = "delaySevereConfirm"
-        static let appMode = "appMode"
+        static let appMode = "appMode"   // old single setting, only read to migrate
+        static let offerQuickPreview = "offerQuickPreview"          // old, migrated
+        static let offerPrivateBrowser = "offerPrivateBrowser"      // old, migrated
+        static let offerBrowserList = "offerBrowserList"            // old, migrated
+        static let openLinksInPrivateBrowser = "openLinksInPrivateBrowser"  // old, migrated
+        static let seriousPolicy = "policySerious"            // old, migrated
+        static let advisoryPolicy = "policyAdvisory"          // old, migrated
+        static let cleanPolicy = "policyClean"                // old, migrated
+        static let overrideSeriousProtections = "overrideSeriousProtections"  // old, migrated
         static let chooserLayout = "chooserLayout"
         static let chooserSize = "chooserSize"
         static let shareAnonymousSystemInfo = "shareAnonymousSystemInfo"
@@ -263,6 +284,7 @@ final class AppSettings: ObservableObject {
         static let hiddenBrowsers = "hiddenBrowsers"
         static let interfaceColour = "interfaceColour"
         static let hasLaunchedBefore = "hasLaunchedBefore"
+        static let completedWizards = "completedWizards"
         static let flagDangerousSchemes = "flagDangerousSchemes"
         static let previewJavaScriptEnabled = "previewJavaScriptEnabled"
         static let stripTrackingParameters = "stripTrackingParameters"
@@ -306,13 +328,13 @@ final class AppSettings: ObservableObject {
         flagDownloadLinks = defaults.object(forKey: Keys.flagDownloadLinks) as? Bool ?? true
         flagURLShorteners = defaults.object(forKey: Keys.flagURLShorteners) as? Bool ?? true
         delaySevereConfirm = defaults.object(forKey: Keys.delaySevereConfirm) as? Bool ?? true
-        appMode = AppMode(rawValue: defaults.string(forKey: Keys.appMode) ?? "") ?? .both
         chooserLayout = ChooserLayout(rawValue: defaults.string(forKey: Keys.chooserLayout) ?? "") ?? .list
         chooserSize = ChooserSize(rawValue: defaults.string(forKey: Keys.chooserSize) ?? "") ?? .small
         shareAnonymousSystemInfo = defaults.bool(forKey: Keys.shareAnonymousSystemInfo)
         updateChannel = UpdateChannel(rawValue: defaults.string(forKey: Keys.updateChannel) ?? "") ?? .stable
         browserOrder = defaults.stringArray(forKey: Keys.browserOrder) ?? []
         hiddenBrowsers = defaults.stringArray(forKey: Keys.hiddenBrowsers) ?? []
+        completedWizards = defaults.stringArray(forKey: Keys.completedWizards) ?? []
         hasCompletedOnboarding = defaults.bool(forKey: Keys.hasCompletedOnboarding)
         interfaceColour = defaults.string(forKey: Keys.interfaceColour) ?? ""
         flagDangerousSchemes = defaults.object(forKey: Keys.flagDangerousSchemes) as? Bool ?? true
@@ -374,45 +396,6 @@ enum UpdateChannel: String, CaseIterable, Identifiable {
             return "Near-final builds shortly before a stable release. Usually solid, occasional rough edges."
         case .beta:
             return "Early, in-development builds. May be unstable or contain bugs. Rapid changes."
-        }
-    }
-}
-
-// MARK: App mode
-enum AppMode: String, CaseIterable, Identifiable {
-    case preview
-    case chooser
-    case both
-
-    var id: String { rawValue }
-
-    var label: String {
-        switch self {
-        case .preview: return "Preview window only"
-        case .chooser: return "Browser chooser only"
-        case .both: return "Both preview window and browser chooser"
-        }
-    }
-
-    var explanation: String {
-        switch self {
-        case .preview:
-            return "Only the private preview window will be used. You can still preview the link and optionally enable security protections."
-        case .chooser:
-            return "Only the browser chooser is available. You can preview the link and optionally enable security protections."
-        case .both:
-            return "Both the browser chooser and private preview will appear. You can choose between the two as you like."
-        }
-    }
-    
-    var icon: String {
-        switch self {
-        case .preview:
-            return "interface.window"
-        case .chooser:
-            return "square.grid.3x2"
-        case .both:
-            return "capsule.on.rectangle"
         }
     }
 }

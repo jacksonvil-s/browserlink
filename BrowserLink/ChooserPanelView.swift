@@ -139,20 +139,23 @@ struct ChooserPanelView: View {
         LinkSupport.previewUnavailableReason(for: url)
     }
 
-    /// Quick Preview is listed in every mode except "chooser only"
-    /// (or as the fallback when no browser was found).
+    /// Short term: a single private preview window. (Also the fallback when
+    /// no browser was found, so there is always something to click.)
     private var showsPreview: Bool {
         guard previewUnavailableReason == nil else { return false }
-        return settings.appMode != .chooser || browsers.isEmpty
+        return policy.preview || browsers.isEmpty
     }
 
-    /// The browser rows are listed unless the mode is "preview only".
-    /// In "preview only" mode they still appear for links that can't be
-    /// previewed, otherwise there would be nothing to click.
+    /// Long term: real browsers. Shown whenever it is switched on, and also
+    /// when nothing else could open this link.
     private var showsBrowsers: Bool {
         guard !browsers.isEmpty else { return false }
-        return settings.appMode != .preview || previewUnavailableReason != nil
+        return policy.browsers || !showsPreview
     }
+
+    /// How worrying this link looks, and what the settings say to do about it.
+    private var level: RiskLevel { RiskLevel.level(for: safetyResult) }
+    private var policy: LevelPolicy { settings.policy(for: level) }
 
     private var isLocked: Bool {
         safetyResult.requiresConfirmation && !hasConfirmedDanger
@@ -174,7 +177,7 @@ struct ChooserPanelView: View {
     }
 
     private var rememberRowIsVisible: Bool {
-        siteKey != nil && safetyResult.reasons.isEmpty && showsBrowsers
+        siteKey != nil && policy.useRememberedSites && !safetyResult.requiresConfirmation && (showsBrowsers || showsPreview)
     }
 
     /// Small grey note explaining why part of the list is missing.
@@ -183,16 +186,12 @@ struct ChooserPanelView: View {
             if browsers.isEmpty {
                 return reason + " No browser was detected on your system, so there is nothing to open this link with."
             }
-            return settings.appMode == .preview ? reason + " Showing your browsers instead." : reason
+            return !policy.browsers ? reason + " Showing your browsers instead." : reason
         }
         if browsers.isEmpty {
             return "Browser chooser unavailable because we did not detect a browser on your system."
         }
-        switch settings.appMode {
-        case .preview: return "Browser chooser unavailable because it has been switched off."
-        case .chooser: return "Preview window unavailable because it has been switched off."
-        case .both: return nil
-        }
+        return nil
     }
 
     private var versionText: String {
@@ -377,7 +376,7 @@ struct ChooserPanelView: View {
                     tint: didCopyLink ? .green : .secondary,
                     action: copyLink
                 )
-                HeaderIconButton(symbol: "gearshape", label: "Preferences…", action: onOpenPreferences)
+                HeaderIconButton(symbol: "gearshape", label: "Settings…", action: onOpenPreferences)
                 HeaderIconButton(symbol: "xmark", label: "Dismiss", action: onDismiss)
             }
         }
@@ -570,14 +569,17 @@ struct ChooserPanelView: View {
     // MARK: List
 
     private var list: some View {
-        VStack(alignment: .leading, spacing: 2) {
+        VStack(alignment: .leading, spacing: 3) {
             if showsPreview {
                 sectionLabel("Private")
+            }
+            if showsPreview {
                 ChooserRow(
                     title: "Quick Preview",
                     subtitle: LinkSupport.httpsUpgrade(of: url) != nil
-                        ? "Tries the secure (https) version · nothing is saved"
-                        : "Private window · nothing is saved",
+                        ? (policy.isCareful ? "Recommended · tries the secure (https) version" : "Tries the secure (https) version")
+                        : (policy.javaScriptOff ? (policy.isCareful ? "Recommended · scripts off, nothing saved" : "Scripts off, nothing saved")
+                                                : (policy.isCareful ? "Recommended · sealed window, nothing saved" : "A sealed window, nothing saved")),
                     badge: "P",
                     isFocused: isFocused(.preview),
                     tint: settings.tintColor,
@@ -907,7 +909,7 @@ private struct ChooserRow<Icon: View>: View {
                 }
             }
             .padding(.horizontal, 10)
-            .padding(.vertical, 7)
+            .padding(.vertical, 8)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(fill))
             .overlay(

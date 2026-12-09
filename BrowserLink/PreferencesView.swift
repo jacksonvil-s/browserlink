@@ -11,7 +11,7 @@ struct PreferencesView: View {
     let onShowDebugChooser: () -> Void
 
     /// Rows below write straight into the shared settings, which keeps this
-    /// window and the menu bar menu in sync.
+    /// window and the Home window in sync.
     @ObservedObject private var settings = AppSettings.shared
 
     @State private var selectedTab: PreferencesTab? = .general
@@ -81,7 +81,7 @@ struct PreferencesView: View {
     private var detail: some View {
         switch currentTab {
         case .general:
-            GeneralPane(settings: settings, onRestartOnboarding: onRestartOnboarding)
+            GeneralPane(settings: settings, updater: updater, onRestartOnboarding: onRestartOnboarding)
         case .browsers:
             BrowsersPane(settings: settings, onSetDefaultBrowser: onSetDefaultBrowser)
         case .chooser:
@@ -158,11 +158,7 @@ private struct SidebarIcon: View {
     let tint: Color
 
     var body: some View {
-        Image(systemName: symbol)
-            .font(.system(size: 12, weight: .semibold))
-            .foregroundStyle(.white)
-            .frame(width: 24, height: 24)
-            .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(tint.gradient))
+        IconTile(symbol: symbol, tint: tint, size: 24)
     }
 }
 
@@ -174,12 +170,7 @@ private struct RowIcon: View {
     let tint: Color
 
     var body: some View {
-        Image(systemName: symbol)
-            .font(.system(size: 11, weight: .semibold))
-            .foregroundStyle(.white)
-            .frame(width: 22, height: 22)
-            .background(RoundedRectangle(cornerRadius: 5.5, style: .continuous).fill(tint.gradient))
-            .accessibilityHidden(true)
+        IconTile(symbol: symbol, tint: tint, size: 22)
     }
 }
 
@@ -252,14 +243,6 @@ private extension View {
     }
 }
 
-/// Dims and disables a row when its master switch is off.
-private extension View {
-    func dimmed(unless enabled: Bool) -> some View {
-        self.opacity(enabled ? 1 : 0.4)
-            .disabled(!enabled)
-    }
-}
-
 /// Coloured heading for a group of security checks.
 private struct SeverityHeader: View {
     let level: SafetyLevel
@@ -287,7 +270,9 @@ private struct SeverityHeader: View {
 
 private struct GeneralPane: View {
     @ObservedObject var settings: AppSettings
+    let updater: SPUUpdater
     let onRestartOnboarding: () -> Void
+    @State private var activeWizard: WizardKind?
 
     var body: some View {
         Form {
@@ -296,17 +281,26 @@ private struct GeneralPane: View {
             }
 
             Section {
-                Picker(selection: $settings.appMode) {
-                    ForEach(AppMode.allCases) { option in
-                        Label(option.label, systemImage: option.icon).tag(option)
+                ForEach(WizardKind.allCases) { kind in
+                    Button {
+                        activeWizard = kind
+                    } label: {
+                        HStack(spacing: 10) {
+                            RowLabel(kind.title, symbol: kind.symbol, tint: kind.tint)
+                            Spacer()
+                            if settings.isWizardCompleted(kind) {
+                                StatusPill(text: "Done", tint: .green, symbol: "checkmark")
+                            }
+                        }
+                        .contentShape(Rectangle())
                     }
-                } label: {
-                    RowLabel("When a link opens", symbol: "cursorarrow.click.2", tint: .blue)
+                    .buttonStyle(.plain)
+                    .help(kind.summary)
                 }
             } header: {
-                Text("Mode")
+                Text("Guided Setup")
             } footer: {
-                Text(settings.appMode.explanation)
+                Text("Each setup shows a live preview and only saves when you finish it.")
             }
 
             Section("Help") {
@@ -314,6 +308,9 @@ private struct GeneralPane: View {
                     Label("Restart Onboarding…", systemImage: "sparkles.rectangle.stack")
                 }
             }
+        }
+        .sheet(item: $activeWizard) { kind in
+            WizardSheet(kind: kind, settings: settings, updater: updater) { activeWizard = nil }
         }
         .formStyle(.grouped)
         .roomyForm()
@@ -324,9 +321,20 @@ private struct GeneralPane: View {
 
 private struct ChooserPane: View {
     @ObservedObject var settings: AppSettings
+    @State private var showingWizard = false
 
     var body: some View {
         Form {
+            Section {
+                Button {
+                    showingWizard = true
+                } label: {
+                    Label("Customize the chooser…", systemImage: "wand.and.stars")
+                }
+            } footer: {
+                Text("Layout, size, screen, sound and site icons, with a live preview.")
+            }
+
             Section {
                 Picker(selection: $settings.chooserLayout) {
                     ForEach(ChooserLayout.allCases) { layout in
@@ -335,7 +343,6 @@ private struct ChooserPane: View {
                 } label: {
                     RowLabel("Browser layout", symbol: "square.grid.2x2.fill", tint: .indigo)
                 }
-                .disabled(settings.appMode == .preview)
 
                 Picker(selection: $settings.chooserSize) {
                     ForEach(ChooserSize.allCases) { option in
@@ -347,9 +354,7 @@ private struct ChooserPane: View {
             } header: {
                 Text("Look")
             } footer: {
-                Text(settings.appMode == .preview
-                     ? "The layout isn't used while the mode is \"\(AppMode.preview.label)\". \(settings.chooserLayout.explanation)"
-                     : settings.chooserLayout.explanation + " The size changes the real size of the window, not the text.")
+                Text(settings.chooserLayout.explanation + " The size changes the real size of the window, not the text.")
             }
 
             Section {
@@ -382,6 +387,9 @@ private struct ChooserPane: View {
                     isOn: $settings.playSoundOnChooserAppear
                 )
             }
+        }
+        .sheet(isPresented: $showingWizard) {
+            ChooserWizard(settings: settings) { showingWizard = false }
         }
         .formStyle(.grouped)
         .roomyForm()
@@ -457,14 +465,8 @@ private struct BrowsersPane: View {
             } header: {
                 Text("Display Order")
             } footer: {
-                Text(
-                    settings.appMode == .preview
-                    ? "The browser list is switched off because the mode is set to \"\(AppMode.preview.label)\". You can change this under General."
-                    : "Drag a browser up or down to change its order. Use the switch to hide it from the chooser. At least one browser always stays visible; to hide them all, set the mode to \"\(AppMode.preview.label)\" under General."
-                )
+                Text("Drag a browser up or down to change its order. Use the switch to hide it from the chooser. At least one browser always stays visible.")
             }
-            .opacity(settings.appMode == .preview ? 0.4 : 1)
-            .disabled(settings.appMode == .preview)
         }
         .formStyle(.grouped)
         .roomyForm()
@@ -547,17 +549,9 @@ private struct LinksPane: View {
                     "Remember Per-Site Choices",
                     symbol: "pin.fill",
                     tint: .blue,
-                    subtitle: "Skip the chooser for sites you've picked a browser for. Links with safety warnings always show it. Hold ⌥ as a link opens to see it anyway (some apps use ⌥-click for their own purposes).",
+                    subtitle: "Open sites you've picked a browser for without the chooser. Links with safety warnings always show it. Use “Change” on the notice, or forget the site below, to choose again.",
                     isOn: $settings.rememberPerSiteChoices
                 )
-                SettingToggle(
-                    "Pause Remembered Sites",
-                    symbol: "pause.circle.fill",
-                    tint: .gray,
-                    subtitle: "Show the chooser for every link for now. Resets when BrowserLink restarts. Also in the menu bar.",
-                    isOn: $settings.pauseSiteRules
-                )
-                .disabled(!settings.rememberPerSiteChoices)
             } header: {
                 Text("Remembered Sites")
             }
@@ -589,7 +583,7 @@ private struct LinksPane: View {
                     "Keep a Recent Links List",
                     symbol: "clock.arrow.circlepath",
                     tint: .teal,
-                    subtitle: "Adds a Recent Links menu to the menu bar for reopening a link you dismissed by accident. Kept in memory only, never saved, and cleared when BrowserLink quits.",
+                    subtitle: "Adds Recent Links to the Home window, the File menu and the Dock menu, for reopening a link you dismissed by accident. Kept in memory only, never saved, and cleared when BrowserLink quits.",
                     isOn: $settings.keepRecentLinks
                 )
 
@@ -621,7 +615,7 @@ private struct LinksPane: View {
             } header: {
                 Text("Recent & Quick Access")
             } footer: {
-                Text("The same shortcuts as the menu bar, for when its icon is hidden.")
+                Text("The same shortcuts are on the Home window, the File menu and the Dock menu.")
             }
         }
         .formStyle(.grouped)
@@ -1014,9 +1008,11 @@ private struct AboutPane: View {
 
     private var content: some View {
         VStack(spacing: 14) {
-            Image(systemName: "link.circle.fill")
-                .font(.system(size: 64))
-                .foregroundStyle(settings.tintColor.gradient)
+            Image(nsImage: NSApp.applicationIconImage)
+                .resizable()
+                .frame(width: 96, height: 96)
+                .shadow(color: settings.tintColor.opacity(0.3), radius: 14, y: 6)
+                .accessibilityHidden(true)
 
             VStack(spacing: 4) {
                 Text("BrowserLink")

@@ -1,139 +1,224 @@
 #!/bin/bash
-set -e  # exit immediately if any command fails
+set -euo pipefail
 
 # ============================================================================
-# BrowserLink Release Script
+# BrowserLink release script
 # ============================================================================
-# Automates: Archive -> Export -> Zip -> Sign & generate appcast
-#
-# What this does NOT do (still manual, on purpose):
-#   - Bumping the version number in Xcode (do this first, before running)
-#   - Uploading the zip to GitHub Releases
-#   - Fixing the <enclosure url> in appcast.xml to match the real GitHub URL
-#   - Committing/pushing appcast.xml to your repo
-# These are left manual because they involve external services (GitHub) and
-# a version bump is a deliberate decision, not something to automate blindly.
+# You build and export BrowserLink.app in Xcode; this does the rest:
+#   1. Zip the app
+#   2. Release notes (opens your editor)
+#   3. Sparkle: sign the zip and add it to appcast.xml
+#   4. README: add the version to the support table
+#   5. Commit, then publish the GitHub Release and push
 #
 # USAGE:
-#   ./release.sh 1.1.0
+#   ./release.sh
 #
+# It asks for the app and the version. (You can still pass them directly:
+#   ./release.sh 2.0.0 /path/to/BrowserLink.app)
+#
+# Needs: git, gh (logged in: gh auth login), and your Sparkle private key in
+# the login keychain (the same one generate_keys made).
 # ============================================================================
 
-if [ -z "$1" ]; then
-    echo "❌ Usage: ./release.sh <version>"
-    echo "   Example: ./release.sh 1.1.0"
-    exit 1
+# Work from the repo root (the folder this script lives in), so it can be run
+# from anywhere and git commit/push act on the right repo.
+cd "$(dirname "${BASH_SOURCE[0]}")"
+git rev-parse --is-inside-work-tree >/dev/null 2>&1 || { echo "❌ release.sh must live inside the BrowserLink git repo."; exit 1; }
+
+# ---- Helpers ----
+step() { echo; echo "▶ $1"; }
+fail() { echo "   ❌ $1"; exit 1; }
+ok() { echo "   ✅ $1"; }
+ask() {  # ask "Question" "default" -> answer in $REPLY_TEXT
+    local prompt="$1" default="${2:-}"
+    if [ -n "$default" ]; then read -r -p "$prompt [$default]: " REPLY_TEXT; REPLY_TEXT="${REPLY_TEXT:-$default}"
+    else read -r -p "$prompt: " REPLY_TEXT; fi
+}
+
+SPARKLE_VERSION="2.6.4"
+SPARKLE_TOOLS_DIR="${SPARKLE_TOOLS_DIR:-$HOME/.cache/browserlink-sparkle-$SPARKLE_VERSION}"
+
+echo "BrowserLink release"
+
+# ---- Check your setup (before asking anything) ----
+step "Checking everything is ready"
+command -v gh >/dev/null || fail "Install the GitHub CLI: brew install gh"
+gh auth status >/dev/null 2>&1 || fail "Not logged in to GitHub. Run: gh auth login"
+REPO="$(gh repo view --json nameWithOwner -q .nameWithOwner 2>/dev/null)" || fail "Could not find the GitHub repo for this folder."
+ok "GitHub: logged in, repo $REPO"
+
+[ "$(git rev-parse --abbrev-ref HEAD)" = "main" ] || fail "Switch to main first."
+git fetch origin main --quiet || fail "Could not reach GitHub."
+[ -z "$(git rev-list HEAD..origin/main)" ] || fail "GitHub has changes you don't have yet. Run: git pull"
+if [ -n "$(git status --porcelain)" ]; then
+    echo "   You have changes that aren't committed yet (probably the code for this release):"
+    git status --short | sed 's/^/     /'
+    read -r -p "   Commit all of them now, as part of this release? [y/N] " commit_all
+    [ "$commit_all" = "y" ] || fail "Commit or stash your changes first, then run this again."
+    ask "   Commit message" "Update BrowserLink"
+    git add -A
+    git commit -q -m "$REPLY_TEXT"
 fi
+ok "Git: on main, nothing left uncommitted"
 
-VERSION="$1"
+[ -f appcast.xml ] || fail "appcast.xml not found in the repo root."
+[ -f README.md ] || fail "README.md not found in the repo root."
+ok "appcast.xml and README.md found"
 
-# ---- CONFIGURE THESE PATHS FOR YOUR MACHINE ----
-PROJECT_PATH="$HOME/Documents/browserlink/BrowserLink.xcodeproj"
-SCHEME_NAME="BrowserLink"
-SPARKLE_TOOLS_DIR="/tmp/sparkle-tools/bin"
-RELEASES_DIR="$HOME/Desktop/BrowserLink-releases"
-# --------------------------------------------------
-
-RELEASE_FOLDER="$RELEASES_DIR/$VERSION"
-ARCHIVE_PATH="$RELEASE_FOLDER/BrowserLink.xcarchive"
-EXPORT_PATH="$RELEASE_FOLDER/export"
-ZIP_NAME="BrowserLink-$VERSION.zip"
-
-echo "🚀 Building BrowserLink v$VERSION"
-echo "   Output folder: $RELEASE_FOLDER"
-echo ""
-
-mkdir -p "$RELEASE_FOLDER"
-
-# ---- 1. Make sure Sparkle tools are available ----
-if [ ! -f "$SPARKLE_TOOLS_DIR/generate_appcast" ]; then
-    echo "📥 Sparkle tools not found — downloading..."
-    curl -L https://github.com/sparkle-project/Sparkle/releases/latest/download/Sparkle-for-Swift-Package-Manager.zip -o /tmp/sparkle-tools.zip
-    unzip -oq /tmp/sparkle-tools.zip -d /tmp/sparkle-tools
-    echo "✅ Sparkle tools ready"
+if [ ! -x "$SPARKLE_TOOLS_DIR/bin/generate_appcast" ]; then
+    echo "   Downloading Sparkle $SPARKLE_VERSION tools..."
+    mkdir -p "$SPARKLE_TOOLS_DIR"
+    curl -fsSL "https://github.com/sparkle-project/Sparkle/releases/download/$SPARKLE_VERSION/Sparkle-$SPARKLE_VERSION.tar.xz" \
+        | tar -xJ -C "$SPARKLE_TOOLS_DIR" || fail "Could not download the Sparkle tools."
 fi
+KEYCHAIN_KEY="$("$SPARKLE_TOOLS_DIR/bin/generate_keys" -p 2>/dev/null || true)"
+[ -n "$KEYCHAIN_KEY" ] || fail "No Sparkle signing key in your keychain (generate_keys found none)."
+ok "Sparkle tools and signing key ready"
 
-# ---- 2. Archive ----
-echo ""
-echo "📦 Archiving (this can take a minute)..."
-xcodebuild archive \
-    -project "$PROJECT_PATH" \
-    -scheme "$SCHEME_NAME" \
-    -configuration Release \
-    -archivePath "$ARCHIVE_PATH" \
-    | xcpretty || true  # xcpretty is optional formatting; falls through fine without it
-
-if [ ! -d "$ARCHIVE_PATH" ]; then
-    echo "❌ Archive failed — check the xcodebuild output above."
-    exit 1
+# ---- Questions ----
+echo
+APP="${2:-}"
+if [ -z "$APP" ]; then
+    # Look in the usual places for an exported app, newest first.
+    GUESS="$(ls -dt "$HOME"/Desktop/BrowserLink.app "$HOME"/Desktop/*/BrowserLink.app \
+        "$HOME"/Downloads/BrowserLink.app 2>/dev/null | head -n 1 || true)"
+    echo "Export BrowserLink.app from Xcode first (Product > Archive > Distribute App > Copy App)."
+    ask "Path to BrowserLink.app (you can drag it into this window)" "$GUESS"
+    APP="$REPLY_TEXT"
 fi
-echo "✅ Archive complete: $ARCHIVE_PATH"
+# Dragging a file into Terminal adds quotes or backslashes; tidy those up.
+APP="${APP//\\ / }"; APP="${APP%\'}"; APP="${APP#\'}"; APP="${APP%\"}"; APP="${APP#\"}"; APP="${APP/#\~/$HOME}"; APP="${APP%/}"
+PLIST="$APP/Contents/Info.plist"
+[ -f "$PLIST" ] || fail "That is not an app: $APP"
+plist() { /usr/libexec/PlistBuddy -c "Print :$1" "$PLIST"; }
 
-# ---- 3. Export the .app from the archive ----
-echo ""
-echo "📤 Exporting .app..."
-
-# A minimal export options plist for "Copy App" style direct distribution
-# (no notarization, no Developer ID signing requirements).
-EXPORT_OPTIONS_PLIST="$RELEASE_FOLDER/ExportOptions.plist"
-cat > "$EXPORT_OPTIONS_PLIST" <<EOF
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>method</key>
-    <string>developer-id</string>
-    <key>signingStyle</key>
-    <string>automatic</string>
-</dict>
-</plist>
-EOF
-
-xcodebuild -exportArchive \
-    -archivePath "$ARCHIVE_PATH" \
-    -exportPath "$EXPORT_PATH" \
-    -exportOptionsPlist "$EXPORT_OPTIONS_PLIST" \
-    || {
-        echo "⚠️  Standard export failed (this can happen without a paid Developer ID)."
-        echo "    Falling back to direct copy from the archive instead..."
-        mkdir -p "$EXPORT_PATH"
-        cp -R "$ARCHIVE_PATH/Products/Applications/BrowserLink.app" "$EXPORT_PATH/"
-    }
-
-if [ ! -d "$EXPORT_PATH/BrowserLink.app" ]; then
-    echo "❌ Export failed — no BrowserLink.app found at $EXPORT_PATH"
-    exit 1
+DETECTED="$(plist CFBundleShortVersionString)"
+VERSION="${1:-}"
+if [ -z "$VERSION" ]; then
+    ask "Version to release" "$DETECTED"
+    VERSION="$REPLY_TEXT"
 fi
-echo "✅ Exported: $EXPORT_PATH/BrowserLink.app"
+VERSION="${VERSION#v}"
+TAG="v$VERSION"
+FOLDER="releases/$TAG"
+ZIP="$FOLDER/BrowserLink-$TAG.zip"
+NOTES="$FOLDER/notes.md"
 
-# ---- 4. Zip it correctly (ditto, not plain zip, to preserve bundle structure) ----
-echo ""
-echo "🗜  Zipping..."
-cd "$EXPORT_PATH"
-ditto -c -k --sequesterRsrc --keepParent BrowserLink.app "$RELEASE_FOLDER/$ZIP_NAME"
-echo "✅ Created: $RELEASE_FOLDER/$ZIP_NAME"
+# ---- Check the app and version ----
+step "Checking the app"
+BUILD="$(plist CFBundleVersion)"
+MIN_OS="$(plist LSMinimumSystemVersion)"
+APP_KEY="$(plist SUPublicEDKey 2>/dev/null || true)"
 
-# ---- 5. Sign + generate appcast ----
-echo ""
-echo "🔏 Signing and generating appcast..."
-"$SPARKLE_TOOLS_DIR/generate_appcast" "$RELEASE_FOLDER"
-echo "✅ appcast.xml generated in $RELEASE_FOLDER"
+[ "$DETECTED" = "$VERSION" ] || fail "The app says version $DETECTED but you chose $VERSION. Bump the version in Xcode, rebuild, and try again."
+if git rev-parse "$TAG" >/dev/null 2>&1 || gh release view "$TAG" >/dev/null 2>&1; then
+    fail "$TAG already exists."
+fi
+grep -q "<sparkle:shortVersionString>$VERSION<" appcast.xml && fail "appcast.xml already lists $VERSION."
+HIGHEST="$(grep -o '<sparkle:version>[0-9]*' appcast.xml | sed 's/.*>//' | sort -n | tail -n 1)"
+[ "$BUILD" -gt "${HIGHEST:-0}" ] 2>/dev/null || fail "Build number $BUILD must be higher than the last release ($HIGHEST). Raise it in Xcode and rebuild."
+[ "$APP_KEY" = "$KEYCHAIN_KEY" ] || fail "The app's Sparkle public key doesn't match the key in your keychain, so updates would be rejected."
+[ -d "$APP/Contents/Frameworks/Sparkle.framework" ] || fail "Sparkle.framework is missing from the app."
+ok "Version $VERSION, build $BUILD (last release: $HIGHEST), needs macOS $MIN_OS"
+ok "Signing key matches"
+if codesign --verify --deep "$APP" >/dev/null 2>&1; then ok "Code signature valid"
+else echo "   ⚠️  The app is unsigned or its signature doesn't verify (fine for a non-notarised release)."; fi
 
-# ---- Done — print next manual steps ----
-echo ""
-echo "🎉 Done! Local build complete for v$VERSION"
-echo ""
-echo "-----------------------------------------------------------"
-echo "NEXT STEPS (still manual):"
-echo "1. Go to: https://github.com/jacksonvil-s/browserlink/releases/new"
-echo "   Tag: v$VERSION"
-echo "   Upload: $RELEASE_FOLDER/$ZIP_NAME"
-echo ""
-echo "2. After publishing, copy the asset's real download URL and check"
-echo "   that it matches the <enclosure url=...> line in:"
-echo "   $RELEASE_FOLDER/appcast.xml"
-echo ""
-echo "3. Copy that appcast.xml into your repo root and push:"
-echo "   cp $RELEASE_FOLDER/appcast.xml /path/to/your/repo/appcast.xml"
-echo "   cd /path/to/your/repo && git add appcast.xml && git commit -m 'Release $VERSION' && git push"
-echo "-----------------------------------------------------------"
+echo
+echo "Ready to release BrowserLink $VERSION from:"
+echo "  $APP"
+read -r -p "Start? [y/N] " go
+[ "$go" = "y" ] || { echo "Cancelled."; exit 0; }
+
+# ---- 1. Zip ----
+step "1/5 Zipping"
+mkdir -p "$FOLDER"
+rm -f "$ZIP"
+ditto -c -k --sequesterRsrc --keepParent "$APP" "$ZIP"
+echo "   $ZIP ($(du -h "$ZIP" | cut -f1))"
+
+# ---- 2. Release notes ----
+step "2/5 Release notes"
+if [ ! -f "$NOTES" ]; then
+    cat > "$NOTES" <<NOTESEOF
+# Version $VERSION
+
+**New features:**
+-
+
+**Changed:**
+-
+
+**Fixed:**
+-
+NOTESEOF
+fi
+"${EDITOR:-nano}" "$NOTES"
+[ -s "$NOTES" ] || { echo "❌ Notes are empty."; exit 1; }
+
+# ---- 3. Sparkle appcast ----
+step "3/5 Signing for Sparkle and updating appcast.xml"
+# generate_appcast signs the zip (using your keychain key) and writes the item.
+# It runs in a scratch folder holding only the new zip, the notes and a copy of
+# the current appcast, so it adds to the existing entries instead of rebuilding.
+SCRATCH="$(mktemp -d)"
+trap 'rm -rf "$SCRATCH"' EXIT
+cp appcast.xml "$SCRATCH/appcast.xml"
+cp "$ZIP" "$SCRATCH/"
+cp "$NOTES" "$SCRATCH/BrowserLink-$TAG.md"
+"$SPARKLE_TOOLS_DIR/bin/generate_appcast" \
+    --download-url-prefix "https://github.com/$REPO/releases/download/$TAG/" \
+    --release-notes-url-prefix "https://raw.githubusercontent.com/$REPO/main/$FOLDER/" \
+    "$SCRATCH"
+
+# generate_appcast names the notes after the zip; ours is called notes.md.
+sed -i '' "s#BrowserLink-$TAG.md#notes.md#" "$SCRATCH/appcast.xml"
+
+# Safety check: the new version is there once and no old version was lost.
+[ "$(grep -c "<sparkle:shortVersionString>$VERSION</sparkle:shortVersionString>" "$SCRATCH/appcast.xml")" = "1" ] \
+    || { echo "❌ The new version is not in the generated appcast. appcast.xml was left alone."; exit 1; }
+for old in $(grep -o "<sparkle:shortVersionString>[^<]*" appcast.xml | sed 's/.*>//'); do
+    grep -q "<sparkle:shortVersionString>$old<" "$SCRATCH/appcast.xml" \
+        || { echo "❌ generate_appcast dropped version $old. appcast.xml was left alone."; exit 1; }
+done
+cp "$SCRATCH/appcast.xml" appcast.xml
+echo "   appcast.xml updated"
+
+# ---- 4. README ----
+step "4/5 Updating the README support table"
+python3 - "$VERSION" <<'PYEOF'
+import re, sys
+version = sys.argv[1]
+text = open("README.md", encoding="utf-8").read()
+if re.search(rf"^\| {re.escape(version)}\b", text, re.M):
+    print("   Already listed; skipped")
+else:
+    text = text.replace(" (latest) |", " |", 1)
+    # Insert under the "Version" table's separator line (not the symbol legend).
+    header = re.search(r"^\| Version .*\n\|[ -|]+\n", text, re.M)
+    if not header:
+        sys.exit("   Could not find the version table in README.md")
+    text = text[:header.end()] + f"| {version} (latest) | ✅ | ✅ | 🟣 |\n" + text[header.end():]
+    open("README.md", "w", encoding="utf-8").write(text)
+    print(f"   Added {version} (latest)")
+PYEOF
+
+# ---- 5. Commit and publish ----
+step "5/5 Review"
+git add "$FOLDER" appcast.xml README.md
+git status --short
+echo
+read -r -p "Commit, push and publish $TAG? [y/N] " answer
+[ "$answer" = "y" ] || { echo "Cancelled. Nothing was pushed (files are staged; run 'git reset' to undo)."; exit 0; }
+
+git commit -m "Release $VERSION"
+# A draft first, so the zip is uploaded before the appcast points to it.
+gh release create "$TAG" "$ZIP" --draft --target main \
+    --title "BrowserLink $VERSION" --notes-file "$NOTES"
+git push origin main
+gh release edit "$TAG" --draft=false
+
+echo
+echo "🎉 BrowserLink $VERSION is live:"
+gh release view "$TAG" --json url -q .url
